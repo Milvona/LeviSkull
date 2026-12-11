@@ -1,5 +1,6 @@
 set_project("LeviSkull")
 set_version("0.0.1")
+set_xmakever("3.0.0")
 set_allowedplats("windows")
 set_allowedarchs("windows|x64")
 add_rules("mode.release", "mode.debug")
@@ -40,20 +41,27 @@ option_end()
 local function common()
     add_defines("NOMINMAX", "WIN32_LEAN_AND_MEAN", "_ITERATOR_DEBUG_LEVEL=0")
     add_cxflags("/utf-8")
-    add_includedirs("src")
-    add_configfiles("pack/head_mask_config.h.in", {filename = "head_mask_config.h", pattern = "@(.-)@"})
-    add_includedirs("$(builddir)/generated")
+    add_includedirs("src/common/common", "src/common/windows", "$(builddir)/generated")
+end
+
+local function head_mask_config()
+    add_configfiles("scripts/HeadMaskConfig.h.in", {filename = "HeadMaskConfig.h", pattern = "@(.-)@"})
     set_configdir("$(builddir)/generated")
-    set_configvar("HEAD_MASK_ID", "33d48fdb-5c0f-44ec-b903-3c49ccb9fd05")
-    set_configvar("HEAD_MASK_VERSION", "0.0.1")
-    set_configvar("HEAD_MASK_MARKER", 731461)
-    set_configvar("PLACED_HEAD_MARKER", 731462)
+    on_load(function (target)
+        import("core.base.json")
+        local config = assert(json.loadfile(path.join(os.projectdir(), "assets", "head-mask.json")))
+        target:set("configvar", "HEAD_MASK_ID", config.id)
+        target:set("configvar", "HEAD_MASK_VERSION", config.version)
+        target:set("configvar", "HEAD_MASK_MARKER", string.format("%d", config.marker))
+        target:set("configvar", "PLACED_HEAD_MARKER", string.format("%d", config.placed_marker))
+    end)
 end
 
 target("LeviSkull-core")
     set_kind("static")
     common()
-    add_files("src/*.cpp|plugin.cpp|native.cpp|allocation.cpp|frame_display.cpp")
+    head_mask_config()
+    add_files("src/common/common/*.cpp", "src/common/$(plat)/*.cpp")
     add_packages("leviskull-sqlite", "nlohmann_json", {public = true})
     add_syslinks("bcrypt", "ole32", "windowscodecs", "winhttp", {public = true})
 
@@ -64,15 +72,17 @@ target("LeviSkull")
     add_deps("LeviSkull-core")
     add_packages("levilamina")
     add_defines('LEVISKULL_LOADER_VERSION="' .. loader_version .. '"')
-    add_files("src/plugin.cpp", "src/native.cpp", "src/allocation.cpp", "src/frame_display.cpp")
+    add_includedirs("src/server/$(plat)")
+    add_files("src/server/$(plat)/*.cpp")
     add_cxflags("-Wno-invalid-offsetof", {force = true})
     if has_config("native_pch") then
-        set_pcxxheader("src/levilamina_pch.h")
+        set_pcxxheader("src/server/windows/LeviLaminaPch.h")
         -- Limit suppression to diagnostics from xmake's Windows PCH wrapper.
         add_cxflags("-Wno-microsoft-include", "-Wno-pragma-system-header-outside-header", {force = true})
     end
     after_build(function (target)
-        local output = path.join(os.projectdir(), "bin", "LeviSkull")
+        local workspace = os.getenv("LEVISKULL_WORKSPACE") or os.projectdir() .. "-local"
+        local output = path.join(workspace, "bin", "LeviSkull")
         os.mkdir(output)
         os.cp(target:targetfile(), output)
         os.cp("manifest.json", output)
@@ -83,12 +93,12 @@ target("LeviSkull-tests")
     set_default(false)
     common()
     add_deps("LeviSkull-core")
-    add_defines('LEVISKULL_FIXTURES="' .. path.join(os.projectdir(), "tests/fixtures"):gsub("\\", "/") .. '"')
-    add_files("tests/main.cpp", "tests/frames.cpp")
+    add_defines('LEVISKULL_FIXTURES="' .. path.join(os.projectdir(), "assets/test"):gsub("\\", "/") .. '"')
+    add_files("test/common/common/Tests.cpp", "test/common/common/FrameTests.cpp")
     for _, case in ipairs({"messages", "command_access", "orientation", "texture", "packets", "store", "view", "chunks", "sparse_chunks",
         "java", "remote_io", "java_queue", "bedrock_lookup", "bedrock_model", "avatar_wire", "native_appearance", "head_mask",
         "placed_persona", "wear", "equipment", "classic_skin", "classic_animation_wire", "frames", "outbound_wire", "store_format",
-        "skin_cache"}) do
+        "skin_cache", "chunk_eviction", "wear_selection"}) do
         add_tests(case, {runargs = {case}})
     end
 
@@ -97,8 +107,14 @@ target("LeviSkull-stand-tests")
     set_default(false)
     common()
     add_deps("LeviSkull-core")
-    add_files("tests/stand_probe.cpp")
+    add_files("test/common/common/StandTests.cpp")
     for _, case in ipairs({"wire", "lifecycle", "overlay", "display", "motion", "fit"}) do
         add_tests(case, {runargs = {case}})
     end
-    add_tests("golden", {runargs = {"golden", path.join(os.projectdir(), "tests/fixtures")}})
+    add_tests("golden", {runargs = {"golden", path.join(os.projectdir(), "assets", "test")}})
+
+target("LeviSkull-bench")
+    set_kind("binary")
+    set_default(false)
+    common()
+    add_files("test/common/common/Benchmarks.cpp")

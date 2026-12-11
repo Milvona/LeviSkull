@@ -1,8 +1,28 @@
-BasedOnStyle: Microsoft
-BreakBeforeBraces: Stroustrup
-ColumnLimit: 110
+BasedOnStyle: LLVM
+AccessModifierOffset: -4
+AlignConsecutiveAssignments: Consecutive
+AlignConsecutiveDeclarations: Consecutive
+AllowShortBlocksOnASingleLine: Empty
+AllowShortFunctionsOnASingleLine: Inline
+BinPackArguments: false
+BinPackParameters: false
+BreakBeforeBinaryOperators: NonAssignment
+ColumnLimit: 120
 IncludeBlocks: Regroup
-InsertBraces: true
+IncludeCategories:
+  - Regex: '^"(ll|mc)/'
+    Priority: 2
+  - Regex: '^"'
+    Priority: 1
+  - Regex: '^<.*\.(h|hpp)>'
+    Priority: 3
+  - Regex: '.*'
+    Priority: 4
+IndentWidth: 4
 InsertNewlineAtEOF: true
-PointerAlignment: Right
-SpacesBeforeTrailingComments: 2
+LineEnding: LF
+PointerAlignment: Left
+SortIncludes: CaseSensitive
+SortUsingDeclarations: LexicographicNumeric
+Standard: Latest
+UseTab: Never

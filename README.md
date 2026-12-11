@@ -53,21 +53,19 @@
 
 ## 构建与验证
 
-准备 Windows x64 MSVC 工具链、Windows SDK、LLVM clang-cl 和 xmake：
+准备 Windows x64 MSVC 工具链、Windows SDK、LLVM（clang-cl、clang-format）、xmake 3.x 和 PowerShell 7：
 
 ```powershell
-xmake repo -u
-xmake f -y -p windows -a x64 -m release
-xmake -y LeviSkull
-xmake test -y
-./pack/build-head-mask.ps1
-./pack/build-release.ps1
+./scripts/workspace.ps1 Build       # 构建并暂存 DLL 与 manifest
+./scripts/workspace.ps1 Check       # 检查 C++ 格式并跑单元测试
+./scripts/workspace.ps1 Bench       # 运行无服务端依赖的 Release 微基准
+./scripts/workspace.ps1 Pack        # 构建及校验遮罩包、发布 ZIP 和 SHA-256
 ```
 
-输出位于 `bin/LeviSkull` 及 `dist`。可用 PowerShell 7 执行 `./pack/build-head-mask.ps1` 重建配套遮罩包。SQLite 静态链接，运行插件不需要 Python；Python 只用于隔离服烟测。
+使用脚本可保持源码检出目录干净：同级的 `LeviSkull-local` 集中存放 DLL（`bin/LeviSkull`）、发布包（`dist`）、xmake 项目配置（`.xmake`）、构建产物（`build`）和编译缓存（若启用，`cache`）。隔离测试服和日志也放在这里的 `qa` 中。可通过 `LEVISKULL_WORKSPACE` 指定其他源码树之外的目录。SQLite 静态链接，Python 只用于隔离服烟测。
 
-- Windows 默认复用 LeviLamina SDK 预编译头，可通过 `xmake f --native_pch=n` 关闭。本机关闭对象缓存、仅重新编译插件入口并链接 DLL，每组两次实测中位数从 28.2 秒降至 21.4 秒；这不是全量构建耗时。
-- 地面头颅从有记录的区块索引按需查库。现有稀疏区块用例同样 16 个区块只需读取 2 个有记录的区块。
-- 皮肤和区块读写复用 SQLite 预编译语句。四个场景共享有大小上限的 LRU 缓存；同一测试中 64 个佩戴者共享一份皮肤。地面头颅达到当轮发包预算后，不再预先加载剩余候选的皮肤。
-- 稳定展示框只周期性校验已选中的候选，不在每 tick 对所有候选查原生区块。只在有工作时获取在线玩家列表，同一 tick 的场景复用该列表。实际整服 CPU 和 TPS 需另行实测。
-- 隔离 BDS 的 `tests/smoke_server.py` 验证原生编码/解码、主命令、新 SQLite 格式及停服；旧格式拒绝由单元测试覆盖。不验证最终画面；实机按 [客户端验收清单](tests/CLIENT_SMOKE.md) 检查。
+- 源码参照 [LeviLamina 的仓库布局与 C++ 规范](https://github.com/LiteLDev/LeviLamina/blob/v26.60.14/AGENTS.md)：`src/common/common` 不依赖 LeviLamina SDK，`src/common/windows` 是 Windows IO，`src/server/windows` 对接服务端。测试代码在 `test`，遮罩配置和二进制测试数据在 `assets`。
+- Windows 默认复用 LeviLamina SDK 预编译头；用 `./scripts/workspace.ps1 Build -NoNativePch` 可关闭。用 `./scripts/workspace.ps1 Format` 应用 C++ 格式。
+- 地面头颅按需查库，候选直接引用已加载的区块记录，优先创建最近的待显示头颅。回收只遍历已经加载的区块数据，不扫描持久化索引；稀疏区块测试的 16 个范围区块只查 2 个有记录区块。
+- 多人穿戴每位观察者只查一次网络可见集合，使用定长候选表；不在锁内发包。盔甲架复用观察者索引和 ID 缓冲；展示框只周期性检查当前选中的候选。四种场景共用有预算的皮肤缓存。
+- `python ./scripts/smoke_server.py ../LeviSkull-local/qa/server` 验证已暂存插件的隔离 BDS 启动、命令、SQLite 和正常停服。微基准不包含发包或整服 TPS；最终画面仍需按 [客户端验收清单](docs/CLIENT_SMOKE.md) 检查。
