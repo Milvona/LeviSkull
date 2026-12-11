@@ -1,0 +1,13 @@
+{
+  "id": "33d48fdb-5c0f-44ec-b903-3c49ccb9fd05",
+  "module_id": "89fdce60-698e-4138-915a-79411a72f514",
+  "version": "0.0.1",
+  "marker": 731461,
+  "placed_marker": 731462,
+  "sample_commit": "15701fa9c13923f12662984c32c124327e40e3d3",
+  "samples": {
+    "player.render_controllers.json": "9fdcf008895fcefcaa5f0bb948728b8d4513007b200c19b717c70908d026299a",
+    "persona.render_controllers.json": "62e1515bfd938a7f810bcf1f71ba5257524d6c7959a02ac8d2bb939c67e38449",
+    "player.animation.json": "cd258200cf312d703ccc3c2c8d3c9b4bb191b44e0d2ae06a98db5ee5ee199e1a"
+  }
+}

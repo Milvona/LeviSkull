@@ -1,0 +1,7 @@
+{
+    "name": "LeviSkull",
+    "entry": "LeviSkull.dll",
+    "version": "0.0.1",
+    "type": "native",
+    "extraInfo": {"levilamina": "26.60.14", "bedrockProtocol": "2225"}
+}

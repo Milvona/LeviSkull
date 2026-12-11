@@ -1,0 +1,8 @@
+BasedOnStyle: Microsoft
+BreakBeforeBraces: Stroustrup
+ColumnLimit: 110
+IncludeBlocks: Regroup
+InsertBraces: true
+InsertNewlineAtEOF: true
+PointerAlignment: Right
+SpacesBeforeTrailingComments: 2

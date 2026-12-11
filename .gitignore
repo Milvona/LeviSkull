@@ -1,0 +1,7 @@
+/.xmake/
+/.qa/
+/build/
+/bin/
+/dist/
+__pycache__/
+/compile_commands.json

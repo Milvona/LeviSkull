@@ -1,0 +1,13 @@
+#pragma once
+
+#include <cstdint>
+#include <string_view>
+
+namespace leviskull::protocol {
+
+inline constexpr std::string_view kHeadMaskPackId = "@HEAD_MASK_ID@";
+inline constexpr std::string_view kHeadMaskPackVersion = "@HEAD_MASK_VERSION@";
+inline constexpr std::int32_t kHeadMaskMark = @HEAD_MASK_MARKER@;
+inline constexpr std::int32_t kPlacedHeadMark = @PLACED_HEAD_MARKER@;
+
+}  // namespace leviskull::protocol
