@@ -64,8 +64,11 @@
 
 使用脚本可保持源码检出目录干净：同级的 `LeviSkull-local` 集中存放 DLL（`bin/LeviSkull`）、发布包（`dist`）、xmake 项目配置（`.xmake`）、构建产物（`build`）和编译缓存（若启用，`cache`）。隔离测试服和日志也放在这里的 `qa` 中。可通过 `LEVISKULL_WORKSPACE` 指定其他源码树之外的目录。SQLite 静态链接，Python 只用于隔离服烟测。
 
-- 源码参照 [LeviLamina 的仓库布局与 C++ 规范](https://github.com/LiteLDev/LeviLamina/blob/v26.60.14/AGENTS.md)：`src/common/common` 不依赖 LeviLamina SDK，`src/common/windows` 是 Windows IO，`src/server/windows` 对接服务端。测试代码在 `test`，遮罩配置和二进制测试数据在 `assets`。
+- 源码参照 [LeviLamina 的 C++ 规范](https://github.com/LiteLDev/LeviLamina/blob/v26.60.14/AGENTS.md)，按 [AGENTS.md](AGENTS.md) 的职责直接分在 `src` 下。只有 `src/server` 依赖 LeviLamina SDK；`src/windows` 提供 Windows 平台实现。测试在 `test`，遮罩配置和二进制夹具在 `assets`。
 - Windows 默认复用 LeviLamina SDK 预编译头；用 `./scripts/workspace.ps1 Build -NoNativePch` 可关闭。用 `./scripts/workspace.ps1 Format` 应用 C++ 格式。
 - 地面头颅按需查库，候选直接引用已加载的区块记录，优先创建最近的待显示头颅。回收只遍历已经加载的区块数据，不扫描持久化索引；稀疏区块测试的 16 个范围区块只查 2 个有记录区块。
-- 多人穿戴每位观察者只查一次网络可见集合，使用定长候选表；不在锁内发包。盔甲架复用观察者索引和 ID 缓冲；展示框只周期性检查当前选中的候选。四种场景共用有预算的皮肤缓存。
+- 放置变更按维度和区块处理。同一区块内的删除至多触发一次 SQLite 存在查询；若有成功写入的头颅则无需查空。未加载的区块不当作头颅已拆除。
+- 地面和展示框在同一轮刷新共享方块快照；方块变更和与快照不一致的展示框更新令旧快照失效。生效前仍核对真实方块、安装面与展示物品。
+- 穿戴候选按维度分组，观察者只遍历同维度佩戴者，再按网络可见性和距离选取目标；不在锁内发包。盔甲架在移动包里只解析一次运行时 ID；展示框按预热和到期时间调度，空闲时不扫描整个观察者表。
+- 四种场景共用有预算的皮肤缓存。有效缓存命中不重复检查皮肤键的十六进制正文；从 SQLite 读出的快照仍核对内容与键是否一致。
 - `python ./scripts/smoke_server.py ../LeviSkull-local/qa/server` 验证已暂存插件的隔离 BDS 启动、命令、SQLite 和正常停服。微基准不包含发包或整服 TPS；最终画面仍需按 [客户端验收清单](docs/CLIENT_SMOKE.md) 检查。
