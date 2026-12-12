@@ -49,6 +49,7 @@ void testHeadChangeBatch();
 void testHeadTransaction();
 void testSpawnBatch();
 void testSpawnRollback();
+void testInventoryDelivery();
 } // namespace leviskull::tests
 
 namespace {
@@ -93,6 +94,9 @@ void testMessages() {
     require(msg::kIssued.get(en, msg::kPlayerHead.get(en, name)) == "Received: Player {#42}'s Head"
                 && msg::kIssued.get(zh, msg::kPlayerHead.get(zh, name)) == "已发放：Player {#42} 的头颅",
             "localize item titles and confirmations without treating names as format strings");
+    require(msg::kIssuedSyncFailed.get(en, name).starts_with("Received: Player {#42}")
+                && msg::kIssuedSyncFailed.get(zh, name).starts_with("已发放：Player {#42}"),
+            "sync failure confirms ownership in both languages");
     require(msg::kAvatarShown.get(en, "Persona", msg::kHeadOnly.get(en), msg::kOriginalId.get(en), 60)
                     == "Persona head-only preview (original ID; 60 seconds). Only you can see it, and nothing "
                        "is saved."
@@ -1611,6 +1615,7 @@ int main(int argc, char** argv) {
         {"skin_projection", ::testSkinProjection},
         {"spawn_batch", leviskull::tests::testSpawnBatch},
         {"spawn_rollback", leviskull::tests::testSpawnRollback},
+        {"inventory_delivery", leviskull::tests::testInventoryDelivery},
         {"outbound_wire", testOutboundWire},
         {"view", testView},
         {"wear", testWear},

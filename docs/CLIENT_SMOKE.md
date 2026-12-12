@@ -3,6 +3,9 @@
 Use a disposable BDS 1.26.60.6 (protocol 2225) server with the release loader recorded in `manifest.json`. Keep it under `../LeviSkull-local/qa/server`, not inside the source checkout. Use an allowlisted test account and a fresh world, not a live world or live inventory. Headless `scripts/smoke_server.py` confirms native packet decoding and database integrity; it does not establish that a real client rendered any head.
 
 1. Join with a stock Bedrock 26.60 client without the optional pack. On a test account with a classic skin, use `/sk bedrock` and `/sk java <known-public-account>` or `/sk texture <known-hash>` for a current 64×64 Java skin. Compare front/back, hat layer, size, and whether the body flashes on first visibility. Check floor, walls, chunk leave/re-entry, and disconnect/reconnect. An old-tag item, if already in the test inventory, should remain vanilla even if the old SQLite file is present beside the new DB. Do not infer a visual result solely from command success.
+
+   - With a free hotbar slot, issue `/sk bedrock`, `/sk java <known-public-account>` and, on a Persona test profile, `/sk avatar give`. At each receipt the item must already be in the client inventory without a vanilla `/give`, reconnect or slot change. Fill every inventory slot with a different item type from the head and check that issuing a head reports a full inventory and leaves the existing stacks unchanged.
+
 2. On an unused test platform, stage the six support blocks first, then the corresponding frames as in the table. `frame` and `glow_frame` should both be covered. For example, north-facing: `setblock 108 73 100 minecraft:frame ["facing_direction"=2,"item_frame_map_bit"=false,"item_frame_photo_bit"=false]`. Leaf blocks and fluids are not test supports.
 
 | Face | Frame position | Stone support position |

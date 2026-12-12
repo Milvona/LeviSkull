@@ -94,11 +94,13 @@ target("LeviSkull-tests")
     configure_target()
     add_deps("LeviSkull-core")
     add_defines('LEVISKULL_FIXTURES="' .. path.join(os.projectdir(), "assets/test"):gsub("\\", "/") .. '"')
-    add_files("test/Tests.cpp", "test/FrameTests.cpp", "test/WorldQueryTests.cpp", "test/SkinCacheLookupTests.cpp", "test/SpawnTests.cpp")
+    add_files("test/Tests.cpp", "test/FrameTests.cpp", "test/WorldQueryTests.cpp", "test/SkinCacheLookupTests.cpp",
+        "test/SpawnTests.cpp", "test/DeliveryTests.cpp")
     for _, case in ipairs({"messages", "command_access", "orientation", "texture", "packets", "store", "view", "chunks", "sparse_chunks",
         "java", "remote_io", "java_queue", "bedrock_lookup", "bedrock_model", "avatar_wire", "native_appearance", "head_mask",
         "placed_persona", "wear", "equipment", "classic_skin", "classic_animation_wire", "frames", "frame_selection", "outbound_wire", "store_format",
-        "frame_movement", "skin_cache", "skin_cache_lookup", "skin_projection", "spawn_batch", "spawn_rollback",
+        "frame_movement", "skin_cache", "skin_cache_lookup", "skin_projection",
+        "spawn_batch", "spawn_rollback", "inventory_delivery",
         "chunk_eviction", "nearby_pruning", "wear_selection", "block_round_cache",
         "head_change_batch", "head_transaction", "head_commit_failure"}) do
         add_tests(case, {runargs = {case}})

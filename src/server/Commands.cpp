@@ -1,3 +1,4 @@
+#include "Inventory.h"
 #include "Plugin.h"
 #include "ServerMessages.h"
 #include "appearance/Appearance.h"
@@ -206,7 +207,11 @@ void LeviSkull::dispatch(const CommandOrigin& origin, CommandOutput& output, std
 
 void LeviSkull::reportCreateError(Player& sender, const std::exception& error) {
     logger().error("{}", msg::kLogCreateFailed.get(serverLanguage(), error.what()));
-    reply(sender, msg::kCreateFailed);
+    try {
+        reply(sender, msg::kCreateFailed);
+    } catch (const std::exception& sendError) {
+        logger().warn("LeviSkull could not notify the recipient: {}", sendError.what());
+    }
 }
 
 void LeviSkull::requestBedrock(Player& player, Viewer& state, std::string_view name) {
@@ -356,10 +361,20 @@ void LeviSkull::givePersonaHead(Player& player, const AvatarAppearance& appearan
 
 void LeviSkull::giveHeadItem(Player& player, const std::string& key, std::string_view title) {
     mSkins.noticeSaved(key);
-    if (native::give(player, key, title)) {
-        reply(player, msg::kIssued, title);
-    } else {
-        reply(player, msg::kInventoryFull);
+    bool synced = true;
+    try {
+        if (!native::give(player, key, title)) {
+            reply(player, msg::kInventoryFull);
+            return;
+        }
+    } catch (const native::InventorySyncError& error) {
+        logger().warn("LeviSkull head issued but inventory sync failed: {}", error.what());
+        synced = false;
+    }
+    try {
+        reply(player, synced ? msg::kIssued : msg::kIssuedSyncFailed, title);
+    } catch (const std::exception& error) {
+        logger().warn("LeviSkull head issued but receipt failed: {}", error.what());
     }
 }
 

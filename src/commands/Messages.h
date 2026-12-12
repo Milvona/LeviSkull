@@ -68,6 +68,9 @@ inline constexpr Text kCreateFailed{"Could not create the head. Check the server
 inline constexpr Text kInventoryFull{"Your inventory is full.", "背包已满。"};
 inline constexpr Format<std::string_view> kPlayerHead{"{}'s Head", "{} 的头颅"};
 inline constexpr Format<std::string_view> kIssued{"Received: {}", "已发放：{}"};
+inline constexpr Format<std::string_view> kIssuedSyncFailed{
+    "Received: {}. Inventory sync failed. Reconnect to refresh it; do not request another head.",
+    "已发放：{}。背包同步失败，请重新连接刷新背包，无需重复领取。"};
 
 inline constexpr Text kAvatarPermission{"You do not have permission to use Persona commands.",
                                         "你没有使用 Persona 指令的权限。"};

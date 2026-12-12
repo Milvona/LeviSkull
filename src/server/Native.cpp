@@ -1,5 +1,6 @@
 #include "Native.h"
 
+#include "Inventory.h"
 #include "appearance/Appearance.h"
 #include "appearance/SkinKey.h"
 #include "display/StandProbe.h"
@@ -313,10 +314,7 @@ bool give(Player& player, const std::string& key, std::string_view title) {
         item.mUserData = std::make_unique<CompoundTag>();
     }
     item.mUserData->putString(std::string(kSkinTag), key);
-    if (!player.add(item)) {
-        return false;
-    }
-    return true;
+    return addHead(player, item);
 }
 
 void sendCurrent(const protocol::Packet& wire) {
