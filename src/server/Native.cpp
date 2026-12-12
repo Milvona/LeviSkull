@@ -34,6 +34,7 @@
 
 #include <atomic>
 #include <format>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 
@@ -376,16 +377,20 @@ bool selfTest() {
     if (!classic) {
         return false;
     }
-    const auto visual = protocol::serializeClassicSkin(
-        classic->key, classic->skin.rgba, protocol::kSkinEngineVersion, classic->skin.slim);
+    const auto visual = std::make_shared<const std::string>(protocol::serializeClassicSkin(
+        classic->key, classic->skin.rgba, protocol::kSkinEngineVersion, classic->skin.slim));
     check(protocol::spawnPlacedPersona(
-              uuid, kFirstActor, {0, 64, 0}, {0, 0, 0}, visual, protocol::PersonaPlacement::Animated),
+              uuid, kFirstActor, {0, 64, 0}, {0, 0, 0}, *visual, protocol::PersonaPlacement::Animated),
           "full classic skull");
+    protocol::SpawnBatch batch;
+    (void)decode(batch.list(uuid, kFirstActor, visual));
+    (void)decode(batch.list(randomActorUuid(), kFirstActor + 1, visual));
     check(protocol::animateFramedHead(kFirstActor, 1, 3), "item-frame animation");
     check(std::array{protocol::previewPlayerSeat(kFirstActor, {0, 1.5F, 0}),
                      protocol::previewLink(99, kFirstActor, true),
                      protocol::previewLink(99, kFirstActor, false),
-                     protocol::previewYaw(kFirstActor, 90.0F)},
+                     protocol::previewYaw(kFirstActor, 90.0F),
+                     protocol::orientStandHead(kFirstActor)},
           "armor-stand rider");
     const auto frame_id     = static_cast<protocol::PacketId>(protocol::kFrameBlockActorPacketId);
     auto       frame_packet = MinecraftPackets::createPacket(static_cast<MinecraftPacketIds>(frame_id));

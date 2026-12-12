@@ -295,6 +295,7 @@ void LeviSkull::refresh(TickPlayers& audience) {
         }
         deliverJava(audience);
         deliverBedrock(audience);
+        protocol::SpawnBatch batch;
         for (auto* player : audience.get()) {
             const auto it = mViewers.find(player->getUuid());
             if (it == mViewers.end()) {
@@ -308,7 +309,7 @@ void LeviSkull::refresh(TickPlayers& audience) {
             }
             if (state.ready_frame <= mFrame) {
                 refreshAvatar(*player, state);
-                refreshViewer(*player, state);
+                refreshViewer(*player, state, batch);
             }
         }
     } catch (const std::exception& error) {

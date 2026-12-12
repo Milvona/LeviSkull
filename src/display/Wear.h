@@ -12,7 +12,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -110,17 +109,20 @@ private:
 };
 
 struct WearTarget {
-    std::uint64_t    revision;
-    WearPose         pose;
-    std::string_view skin;
+    std::uint64_t                      revision;
+    WearPose                           pose;
+    std::shared_ptr<const std::string> skin;
 };
 
+// Sources own the skin for the tick. Borrow only from the completed, immutable source list;
+// selecting eight owners for every viewer must not take eight shared ownership references.
 class WearTargets {
 public:
-    using Entry                           = std::pair<std::uint64_t, WearTarget>;
+    using Entry                           = std::pair<std::uint64_t, const WearTarget*>;
     static constexpr std::size_t Capacity = 8;
 
-    void add(std::uint64_t owner, WearTarget target) noexcept {
+    void add(std::uint64_t, const WearTarget&&) = delete;
+    void add(std::uint64_t owner, const WearTarget& target) noexcept {
         if (full()) {
             return;
         }
@@ -133,7 +135,7 @@ public:
         auto* const insertion = mEntries.data() + position;
         auto* const end       = mEntries.data() + mSize;
         std::move_backward(insertion, end, end + 1);
-        *insertion = {owner, target};
+        *insertion = {owner, &target};
         ++mSize;
     }
 
@@ -142,7 +144,7 @@ public:
     [[nodiscard]] const WearTarget*      find(std::uint64_t owner) const noexcept {
         const auto list = entries();
         const auto it   = std::ranges::lower_bound(list, owner, std::ranges::less{}, &Entry::first);
-        return it != list.end() && it->first == owner ? &it->second : nullptr;
+        return it != list.end() && it->first == owner ? it->second : nullptr;
     }
 
 private:
@@ -282,8 +284,8 @@ public:
             if (owner == viewer || mShown.contains(owner)) {
                 continue;
             }
-            const auto actor = spawn(next++, target);
-            mShown.emplace(owner, Entry{actor, target.revision, tick, target.pose});
+            const auto actor = spawn(next++, *target);
+            mShown.emplace(owner, Entry{actor, target->revision, tick, target->pose});
             break; // Spread large PlayerList skin loads across ticks per observer.
         }
     }

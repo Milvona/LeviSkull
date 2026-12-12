@@ -278,18 +278,15 @@ bool Store::hasSkin(std::string_view key) const {
     return stmt->next();
 }
 
-std::optional<StoredSkin> Store::loadSkin(std::string_view key) const {
-    if (const auto parsed = SkinKeyView::parse(key)) {
-        return loadSkin(*parsed);
-    }
-    return std::nullopt;
-}
+namespace {
 
-std::optional<StoredSkin> Store::loadSkin(SkinKeyView key) const {
+// Materialize either a stored asset or a ready-to-send visual before SQLite releases the BLOB.
+template <typename Result, typename Classic, typename Persona>
+std::optional<Result> readSkin(const Statement& query, SkinKeyView key, Classic classic, Persona persona) {
     const auto           kind = key.kind();
     constexpr std::array limits{
         1 + 128 * 128 * 4, static_cast<int>(kMaxStoredPersona), static_cast<int>(kModelRgbaSize + kMaxModelGeometry)};
-    const auto stmt = mQueries->read_skin.use();
+    const auto stmt = query.use();
     stmt->bind(1, key.text());
     stmt->bind(2, limits[static_cast<std::size_t>(kind)]);
     if (!stmt->next()) {
@@ -310,13 +307,10 @@ std::optional<StoredSkin> Store::loadSkin(SkinKeyView key) const {
         if (!textureWidth(rgba.size()) || classicSkinKey(rgba, slim) != key.text()) {
             return std::nullopt;
         }
-        return ClassicSkin{std::string(rgba), slim};
+        return classic(rgba, slim);
     }
     case SkinKind::Persona:
-        if (auto skin = readStoredPersona(key.text(), payload)) {
-            return std::move(*skin);
-        }
-        break;
+        return persona(payload);
     case SkinKind::Model:
         if (payload.size() > kModelRgbaSize && key.text().substr(skinPrefix(kind).size()) == sha256(payload)) {
             return HeadModel{std::string(payload.substr(kModelRgbaSize)),
@@ -325,6 +319,38 @@ std::optional<StoredSkin> Store::loadSkin(SkinKeyView key) const {
         break;
     }
     return std::nullopt;
+}
+
+} // namespace
+
+std::optional<StoredSkin> Store::loadSkin(std::string_view key) const {
+    const auto parsed = SkinKeyView::parse(key);
+    if (!parsed) {
+        return std::nullopt;
+    }
+    return readSkin<StoredSkin>(
+        mQueries->read_skin,
+        *parsed,
+        [](std::string_view rgba, bool slim) { return ClassicSkin{std::string(rgba), slim}; },
+        [key](std::string_view payload) { return readStoredPersona(key, payload); });
+}
+
+std::optional<SkinVisual>
+Store::loadVisual(SkinKeyView key, bool masked, std::unique_ptr<PersonaPatch>& alternate) const {
+    return readSkin<SkinVisual>(
+        mQueries->read_skin,
+        key,
+        [key](std::string_view rgba, bool slim) {
+            return ClassicVisual{protocol::serializeClassicSkin(key.text(), rgba, protocol::kSkinEngineVersion, slim)};
+        },
+        [&](std::string_view payload) -> std::optional<PersonaVisual> {
+            auto projected = projectPersona(key.text(), payload, masked);
+            if (!projected) {
+                return std::nullopt;
+            }
+            alternate = std::move(projected->alternate);
+            return PersonaVisual{std::move(projected->wire)};
+        });
 }
 
 void Store::setHead(std::string_view dimension, BlockPos pos, const Head& head) {

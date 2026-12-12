@@ -1,6 +1,7 @@
 #include "Plugin.h"
 #include "ServerMessages.h"
 #include "appearance/SkinKey.h"
+#include "display/Spawn.h"
 #include "protocol/Packets.h"
 
 #include "ll/api/io/Logger.h"
@@ -69,12 +70,13 @@ void LeviSkull::refreshWear(TickPlayers& audience) {
             const auto  pose     = wearPose(feet, rotation.x, rotation.y);
             if (pose) {
                 mActiveWear.add({{runtime, address, static_cast<int>(owner->getDimensionId()), feet},
-                                 {helmet.revision(), *pose, *helmet.visual()}});
+                                 {helmet.revision(), *pose, helmet.visual()}});
             }
         }
         if (!previously_worn && !mHadWorn) {
             return;
         }
+        protocol::SpawnBatch batch;
         for (const auto* viewer : players) {
             const auto it = mViewers.find(viewer->getUuid());
             if (it == mViewers.end() || it->second.ready_frame > mFrame) {
@@ -99,9 +101,12 @@ void LeviSkull::refreshWear(TickPlayers& audience) {
                 mWearTick,
                 [&](ActorId id, const WearTarget& target) {
                     const WearActor actor{randomActorUuid(), id};
-                    for (const auto& packet : protocol::spawnWornPersona(actor.uuid, id, target.pose, target.skin)) {
-                        send(*viewer, packet);
-                    }
+                    const auto      add = protocol::addWornPersona(actor.uuid, id, target.pose);
+                    sendSpawn(actor.uuid,
+                              id,
+                              batch.list(actor.uuid, id, target.skin),
+                              add,
+                              [&](const protocol::Packet& packet) { send(*viewer, packet); });
                     return actor;
                 },
                 [&](ActorId id, const WearPose& pose) { send(*viewer, protocol::moveWornPersona(id, pose)); },

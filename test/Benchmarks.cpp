@@ -1,9 +1,11 @@
+#include "Benchmark.h"
 #include "StandFixture.h"
 #include "appearance/ClassicSkin.h"
 #include "appearance/SkinKey.h"
 #include "display/FrameSelection.h"
 #include "display/StandDisplay.h"
 #include "display/Wear.h"
+#include "protocol/Packets.h"
 #include "storage/SkinCache.h"
 #include "storage/Store.h"
 #include "world/BlockRoundCache.h"
@@ -31,40 +33,6 @@
 #include <vector>
 
 namespace leviskull::benchmarks {
-
-using Clock = std::chrono::steady_clock;
-
-template <typename Before, typename After>
-void compare(std::string_view name, std::size_t iterations, Before before, After after) {
-    std::array<double, 5> oldTimes{}, newTimes{};
-    const auto            time = [&](auto operation, double& perView) {
-        std::uint64_t checksum = 0;
-        const auto    start    = Clock::now();
-        for (std::size_t i = 0; i < iterations; ++i) {
-            checksum += operation(i);
-        }
-        perView =
-            std::chrono::duration<double, std::nano>(Clock::now() - start).count() / static_cast<double>(iterations);
-        return checksum;
-    };
-    for (std::size_t sample = 0; sample < oldTimes.size(); ++sample) {
-        std::uint64_t oldSum, newSum;
-        if (sample % 2 == 0) {
-            oldSum = time(before, oldTimes[sample]);
-            newSum = time(after, newTimes[sample]);
-        } else {
-            newSum = time(after, newTimes[sample]);
-            oldSum = time(before, oldTimes[sample]);
-        }
-        if (oldSum != newSum || oldSum == 0) {
-            throw std::runtime_error("Benchmark mismatch: " + std::string(name));
-        }
-    }
-    std::ranges::sort(oldTimes);
-    std::ranges::sort(newTimes);
-    std::cout << name << ": " << std::fixed << std::setprecision(1) << oldTimes[2] << " -> " << newTimes[2]
-              << " ns/view (" << std::setprecision(2) << oldTimes[2] / newTimes[2] << "x, median of five)\n";
-}
 
 static std::uint64_t headChecksum(BlockPos pos, const Head& head) {
     return static_cast<std::uint64_t>(pos.x + 128) * 1048576 + static_cast<std::uint64_t>(pos.y) * 1024
@@ -361,10 +329,11 @@ static void wear() {
     std::unordered_map<int, std::unordered_set<std::uint64_t>> visibility;
     std::mutex                                                 mutex;
     constexpr float                                            radiusSquared = 24 * 24;
+    const auto                                                 skin = std::make_shared<const std::string>("skin");
     for (std::size_t i = 0; i < owners.size(); ++i) {
         const auto  id = 100 + (i * 17) % owners.size();
         const Point feet{static_cast<float>(i % 9), 64, static_cast<float>(i % 13)};
-        owners[i] = {{id, static_cast<int>(i), 0, feet}, {id, {feet, 0, 0}, "skin"}};
+        owners[i] = {{id, static_cast<int>(i), 0, feet}, {id, {feet, 0, 0}, skin}};
     }
     for (std::size_t i = 0; i < viewers.size(); ++i) {
         auto& viewer = viewers[i];
@@ -376,7 +345,7 @@ static void wear() {
         }
     }
     const auto oldSelection = [&](const Client& viewer) {
-        std::map<std::uint64_t, WearTarget> result;
+        std::map<std::uint64_t, const WearTarget*> result;
         for (const auto& [owner, target] : owners) {
             if (owner.id == viewer.id || owner.address == viewer.address || owner.dimension != viewer.dimension
                 || distanceSquared(viewer.feet, owner.feet) > radiusSquared) {
@@ -388,7 +357,7 @@ static void wear() {
                 return it != visibility.end() && it->second.contains(owner.id);
             }();
             if (sees) {
-                result.emplace(owner.id, target);
+                result.emplace(owner.id, &target);
                 if (result.size() == WearTargets::Capacity) {
                     break;
                 }
@@ -413,7 +382,7 @@ static void wear() {
     const auto checksum = [](const auto& targets) {
         std::uint64_t result = 0;
         for (const auto& [owner, target] : targets) {
-            result = result * 31 + owner + target.revision;
+            result = result * 31 + owner + target->revision;
         }
         return result;
     };
@@ -433,11 +402,12 @@ static void wearDimensionCounts() {
     const Point                       feet{0, 64, 0};
     std::vector<ActiveWear<int>>      all;
     WearSources<int>                  grouped;
+    const auto                        skin = std::make_shared<const std::string>("skin");
     std::unordered_set<std::uint64_t> known;
     for (int row = 0; row < perDimension; ++row) {
         for (int dim = 0; dim < dimensions; ++dim) {
             const auto            id = static_cast<std::uint64_t>(1 + row * dimensions + dim);
-            const ActiveWear<int> owner{{id, 1, dim, feet}, {id, {feet, 0, 0}, "skin"}};
+            const ActiveWear<int> owner{{id, 1, dim, feet}, {id, {feet, 0, 0}, skin}};
             known.insert(id);
             all.push_back(owner);
             grouped.add(owner);
@@ -470,12 +440,12 @@ validateWarmSkin(SkinCache& cache, const Store& store, std::string_view key) {
     if (!canAnimateSkin(key)) {
         return {};
     }
-    auto visual = cache.get(store, key);
+    auto visual = cache.get(store, key, false);
     if (const auto* classic = std::get_if<ClassicVisual>(visual.get())) {
         return {std::move(visual), &classic->wire};
     }
-    if (const auto* persona = std::get_if<PersonaSnapshot>(visual.get())) {
-        return {std::move(visual), &persona->animated()};
+    if (const auto* persona = std::get_if<PersonaVisual>(visual.get())) {
+        return {std::move(visual), &persona->wire};
     }
     return {};
 }
@@ -640,6 +610,7 @@ int main() {
         leviskull::benchmarks::idleStands();
         leviskull::benchmarks::activeStands();
         leviskull::benchmarks::activeFrames();
+        leviskull::benchmarks::stressDisplays();
         leviskull::benchmarks::wear();
         leviskull::benchmarks::wearDimensionCounts();
         leviskull::benchmarks::warmSkin();

@@ -6,11 +6,14 @@
 #include "appearance/ClassicGeometry.h"
 #include "appearance/ClassicSkin.h"
 #include "display/FramePose.h"
+#include "display/StandAnimation.h"
 #include "display/Wear.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <concepts>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -24,8 +27,8 @@ constexpr float            kHitbox           = 0.001F;
 constexpr float            kPlayerMoveHeight = 1.62F; // AddPlayer uses model origin, movement/seat takes eye position.
 constexpr std::string_view kHeadGrow         = "animation.horse.baby_transform";
 constexpr std::string_view kHeadWiden        = "animation.horse.v2.baby_transform";
-constexpr std::string_view kFrameTrack       = "animation.ender_dragon.neck_head_movement";
-constexpr std::string_view kFrameController  = "esk_frame_axes";
+constexpr std::string_view kOrientationTrack = "animation.ender_dragon.neck_head_movement";
+constexpr std::size_t      kMaxRuntimeBytes  = 10; // VarUInt64
 
 enum class Metadata : std::uint8_t {
     Flags                 = 0,
@@ -54,6 +57,9 @@ constexpr std::string_view kClassicWidePatch = R"({"geometry":{"default":"geomet
 constexpr std::string_view kClassicSlimPatch = R"({"geometry":{"default":"geometry.humanoid.customSlim"}})";
 class Writer {
 public:
+    Writer() = default;
+    explicit Writer(std::string&& buffer) : mData(std::move(buffer)) { mData.clear(); }
+
     void reserve(std::size_t bytes) { mData.reserve(bytes); }
 
     void byte(std::uint8_t value) { mData.push_back(std::bit_cast<char>(value)); }
@@ -228,16 +234,15 @@ Packet addPlayer(const ActorUuid& uuid,
     return std::move(add).finish(PacketId::AddPlayer);
 }
 
-template <typename WriteSkin>
-Packet
-listPlayer(const ActorUuid& uuid, ActorId actor, std::string_view label, WriteSkin write_skin, std::size_t skin_bytes) {
-    Writer out;
-    out.reserve(64 + label.size() + skin_bytes);
+void writeListIdentity(Writer& out, const ActorUuid& uuid, ActorId actor) {
     out.varUInt(1); // One entry
     out.varUInt(1); // Add variant
     out.byte(0);    // Add action
     out.uuid(uuid);
     out.varInt(actor);
+}
+
+template <typename WriteSkin> Packet finishList(Writer& out, std::string_view label, WriteSkin write_skin) {
     out.blob(label);
     out.blob({}); // XUID
     out.blob({}); // PlayFab ID
@@ -249,6 +254,15 @@ listPlayer(const ActorUuid& uuid, ActorId actor, std::string_view label, WriteSk
     return std::move(out).finish(PacketId::PlayerList);
 }
 
+template <typename WriteSkin>
+Packet
+listPlayer(const ActorUuid& uuid, ActorId actor, std::string_view label, WriteSkin write_skin, std::size_t skin_bytes) {
+    Writer out;
+    out.reserve(64 + label.size() + skin_bytes);
+    writeListIdentity(out, uuid, actor);
+    return finishList(out, label, write_skin);
+}
+
 void writeAvatarSkin(Writer& out, const AvatarAppearance& appearance, std::string_view id = {}) {
     out.blob(id.empty() ? std::string_view(appearance.skin_id) : id);
     out.raw(appearance.before_full_id); // Leave the resource patch, geometry, RGBA and animations intact.
@@ -256,6 +270,8 @@ void writeAvatarSkin(Writer& out, const AvatarAppearance& appearance, std::strin
     out.raw(appearance.after_full_id); // Includes the original Persona and tint information.
     out.raw(kUntrustedAvatarTail);     // Non-primary, no override, untrusted, empty profile hash.
 }
+
+} // namespace
 
 Packet unlistPlayer(const ActorUuid& uuid) {
     Writer out;
@@ -265,8 +281,6 @@ Packet unlistPlayer(const ActorUuid& uuid) {
     out.uuid(uuid);
     return std::move(out).finish(PacketId::PlayerList);
 }
-
-} // namespace
 
 std::array<Packet, 2> spawnModel(const ActorUuid& uuid,
                                  ActorId          actor,
@@ -330,18 +344,57 @@ serializeClassicSkin(std::string_view skin_key, std::string_view rgba, std::stri
     return std::move(out).finish();
 }
 
+const Packet& SpawnBatch::list(const ActorUuid& uuid, ActorId actor, const std::shared_ptr<const std::string>& skin) {
+    if (!skin || skin->empty() || skin->size() > kMaxStoredPersona) {
+        throw std::invalid_argument("Missing or oversized PlayerList skin");
+    }
+    // Reserve only one slot for jumbo skins. Eviction cannot pin the source LRU entry or
+    // mistake a later allocation at the same address for the same immutable skin.
+    constexpr std::size_t kSmallLimit = 1024 * 1024;
+    std::span<Entry>      slots{mEntries};
+    slots = skin->size() > kSmallLimit ? slots.last(1) : slots.first(slots.size() - 1);
+    Writer header(std::move(mIdentity));
+    writeListIdentity(header, uuid, actor);
+    mIdentity = std::move(header).finish();
+    for (auto& entry : slots) {
+        if (entry.prefix == mIdentity.size() && entry.skin.lock() == skin) {
+            std::copy(mIdentity.begin(), mIdentity.end(), entry.packet.payload.begin());
+            return entry.packet;
+        }
+    }
+    // Invalidate before recycling the buffer: a failed allocation must not publish a partial packet.
+    auto& target = slots[slots.size() == 1 ? 0 : mNext++ % slots.size()];
+    target.skin.reset();
+    Writer out(std::move(target.packet.payload));
+    out.reserve(64 + skin->size());
+    out.raw(mIdentity);
+    target.packet = finishList(out, {}, [&](Writer& body) { body.raw(*skin); });
+    target.skin   = skin;
+    target.prefix = mIdentity.size();
+    ++mBuilds;
+    return target.packet;
+}
+
+Packet addPlacedPersona(const ActorUuid& uuid, ActorId actor, BlockPos pos, Facing facing, PersonaPlacement mode) {
+    if (mode == PersonaPlacement::Animated) {
+        return addPlayer(uuid, actor, animatedPersonaPosition(pos, facing), facing.yaw, kAnimatedPersonaScale);
+    }
+    return addPlayer(uuid, actor, personaPosition(pos, facing), facing.yaw, kPlacedHeadScale, kPlacedHeadMark);
+}
+
+Packet addWornPersona(const ActorUuid& uuid, ActorId actor, const WearPose& pose, float scale) {
+    return addPlayer(uuid, actor, pose.origin, pose.yaw, scale, 0, pose.pitch);
+}
+
 std::array<Packet, 2> spawnPlacedPersona(const ActorUuid& uuid,
                                          ActorId          actor,
                                          BlockPos         pos,
                                          Facing           facing,
                                          std::string_view serialized_skin,
                                          PersonaPlacement mode) {
-    if (mode == PersonaPlacement::Animated) {
-        return spawnAnimatedAvatar(uuid, actor, animatedPersonaPosition(pos, facing), facing.yaw, serialized_skin);
-    }
     return {listPlayer(
                 uuid, actor, {}, [&](Writer& out) { out.raw(serialized_skin); }, serialized_skin.size()),
-            addPlayer(uuid, actor, personaPosition(pos, facing), facing.yaw, kPlacedHeadScale, kPlacedHeadMark)};
+            addPlacedPersona(uuid, actor, pos, facing, mode)};
 }
 
 std::array<Packet, 2> spawnAnimatedAvatar(
@@ -355,11 +408,12 @@ std::array<Packet, 2> spawnWornPersona(
     const ActorUuid& uuid, ActorId actor, const WearPose& pose, std::string_view serialized_skin, float scale) {
     return {listPlayer(
                 uuid, actor, {}, [&](Writer& out) { out.raw(serialized_skin); }, serialized_skin.size()),
-            addPlayer(uuid, actor, pose.origin, pose.yaw, scale, 0, pose.pitch)};
+            addWornPersona(uuid, actor, pose, scale)};
 }
 
 Packet moveWornPersona(ActorId actor, const WearPose& pose) {
     Writer out;
+    out.reserve(kMaxRuntimeBytes + 6 * sizeof(float) + 5);
     out.varUInt(static_cast<std::uint64_t>(actor));
     out.real(pose.origin.x);
     out.real(pose.origin.y + kPlayerMoveHeight);
@@ -479,30 +533,52 @@ std::optional<ActorId> removedActorId(std::string_view payload) {
     return std::bit_cast<ActorId>((*bits >> 1U) ^ (0U - (*bits & 1U)));
 }
 
-Packet playAnimation(ActorId          actor,
-                     std::string_view animation,
-                     std::string_view controller,
-                     std::string_view stop_expression) {
+namespace {
+
+Writer animationPrefix(std::string_view animation, std::string_view controller, std::string_view stopExpression = "0") {
     Writer out;
     out.blob(animation);
     out.blob("default");
-    out.blob(stop_expression);
+    out.blob(stopExpression);
     out.littleEndian(std::uint32_t{13}); // Molang version, protocol 2225
     out.blob(controller);
     out.real(0.0F);
     out.varUInt(1);
+    return out;
+}
+
+// All fixed tracks target one actor. Keep only the invariant bytes; the runtime
+// ID has a variable width and belongs exclusively to the current recipient.
+Packet bindAnimation(std::string_view prefix, ActorId actor) {
+    Writer out;
+    out.reserve(prefix.size() + kMaxRuntimeBytes);
+    out.raw(prefix);
+    out.varUInt(static_cast<std::uint64_t>(actor));
+    return std::move(out).finish(PacketId::AnimateEntity);
+}
+
+} // namespace
+
+Packet playAnimation(ActorId          actor,
+                     std::string_view animation,
+                     std::string_view controller,
+                     std::string_view stop_expression) {
+    auto out = animationPrefix(animation, controller, stop_expression);
     out.varUInt(static_cast<std::uint64_t>(actor));
     return std::move(out).finish(PacketId::AnimateEntity);
 }
 
 std::array<Packet, 2> animateSmallHead(ActorId actor) {
-    return {playAnimation(actor, kHeadGrow, "__runtime_controller"), playAnimation(actor, kHeadWiden, "esk_fit_a")};
+    static const auto grow  = animationPrefix(kHeadGrow, "__runtime_controller").finish();
+    static const auto widen = animationPrefix(kHeadWiden, "esk_fit_a").finish();
+    return {bindAnimation(grow, actor), bindAnimation(widen, actor)};
 }
 
 std::array<Packet, 3> animatePersonaHead(ActorId actor) {
     // The old horse clip offsets the tiny scale; a second v2 track adds the stand/placed cover margin.
-    auto tracks = animateSmallHead(actor);
-    return {std::move(tracks[0]), std::move(tracks[1]), playAnimation(actor, kHeadWiden, "esk_fit_b")};
+    static const auto widen  = animationPrefix(kHeadWiden, "esk_fit_b").finish();
+    auto              tracks = animateSmallHead(actor);
+    return {std::move(tracks[0]), std::move(tracks[1]), bindAnimation(widen, actor)};
 }
 
 Packet setFramedHeadOrientation(ActorId actor, int face, int turn) {
@@ -514,8 +590,15 @@ Packet setFramedHeadOrientation(ActorId actor, int face, int turn) {
 }
 
 Packet orientFramedHead(ActorId actor) {
-    static const auto expression = frame::orientationExpression();
-    return playAnimation(actor, kFrameTrack, kFrameController, expression);
+    static const auto track =
+        animationPrefix(kOrientationTrack, "esk_frame_axes", frame::orientationExpression()).finish();
+    return bindAnimation(track, actor);
+}
+
+Packet orientStandHead(ActorId actor) {
+    static const auto track =
+        animationPrefix(kOrientationTrack, "esk_stand_axes", standprobe::framePoseExpression()).finish();
+    return bindAnimation(track, actor);
 }
 
 std::array<Packet, 4> animateFramedHead(ActorId actor, int face, int turn) {

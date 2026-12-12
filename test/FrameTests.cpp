@@ -633,6 +633,129 @@ void testFrameSelection() {
             "a recovered nearer frame returns to the front and no dormant work remains");
 }
 
+void testFrameMovement() {
+    using namespace leviskull;
+    struct Entry {
+        std::uint64_t observed_at = 0, retry_at = 0;
+        bool          visible = false;
+    };
+    const auto ready  = [](BlockPos) { return true; };
+    const auto retire = [](BlockPos, Entry& entry, bool restore) {
+        require(restore, "moving away from a loaded frame restores the vanilla item");
+        entry.visible = false;
+    };
+    std::size_t scanned = 0, full = 0;
+    for (int viewer = 0; viewer < 32; ++viewer) {
+        std::map<BlockPos, Entry> frames;
+        frame::Selection          selection;
+        const int                 base = (viewer - 16) * 1024;
+        const int                 step = 1 + viewer % 6;
+        for (int x = -8; x < 8; ++x) {
+            for (int z = -4; z < 4; ++z) {
+                frames.try_emplace({base + x * step, 64 + (x + z) % 3, z * step - base});
+            }
+        }
+        std::vector<std::pair<float, BlockPos>> expected;
+        for (std::uint64_t tick = 1; tick <= 256; ++tick) {
+            const auto  phase = static_cast<int>(tick + viewer);
+            const Point feet{
+                base + (phase % 80 - 40) / 8.0F, 64 + phase % 13 / 32.0F, (phase % 40 - 20) / 16.0F - base};
+            if (tick == 33 || tick == 167) {
+                frames.at(selection.positions().front()).retry_at = tick + 8;
+                selection.invalidate();
+            }
+            if (tick == 103) {
+                frames.erase(selection.positions().front());
+                frames.try_emplace({base, 65, -base});
+                selection.invalidate(); // Same frame count, different position.
+            }
+
+            expected.clear();
+            for (const auto& [pos, entry] : frames) {
+                const float d = frame::Selection::distance(feet, pos);
+                if (d <= 32 * 32 && tick >= entry.retry_at) {
+                    expected.emplace_back(d, pos);
+                }
+            }
+            std::ranges::sort(expected);
+            expected.resize(std::min(expected.size(), frame::Selection::kMaxVisible));
+            const auto rows     = selection.rebuild(feet, tick, frames, retire, ready);
+            const auto selected = selection.positions();
+            require(selected.size() == expected.size(), "moving selection fills every available slot");
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                auto& entry = frames.at(expected[i].second);
+                require(selected[i] == expected[i].second, "shortlist matches exhaustive ranking");
+                require(rows[i] == (selection.needsVisit(tick) ? &entry : nullptr),
+                        "borrow map nodes only when processing the visible set");
+                require(entry.visible || selection.needsVisit(tick), "newly visible frames wake a settled view");
+                entry.visible = true;
+            }
+            require(std::ranges::count_if(frames, [](const auto& frame) { return frame.second.visible; })
+                        == static_cast<std::ptrdiff_t>(selected.size()),
+                    "all former slots outside the moving selection retire");
+            selection.settle();
+            scanned += selection.lastScanned();
+            full += frames.size();
+        }
+    }
+    require(scanned * 2 < full, "short strides avoid most candidate distance calculations");
+
+    std::map<BlockPos, Entry> lane;
+    for (int x = -64; x < 64; ++x) {
+        lane.try_emplace({x, 64, 0});
+    }
+    frame::Selection jumping;
+    jumping.rebuild({-30, 64, 0}, 1, lane, retire, ready);
+    jumping.rebuild({30, 64, 0}, 2, lane, retire, ready);
+    require(jumping.lastScanned() == lane.size() && jumping.positions().front().x == 29,
+            "a long jump ranks from the new position without reusing the former shortlist");
+    jumping.rebuild({30.125F, 64, 0}, 3, lane, retire, ready);
+    jumping.rebuild({30.25F, 64, 0}, 4, lane, retire, ready);
+    require(jumping.lastScanned() < lane.size() && jumping.positions().front().x == 30,
+            "shortlist reuse resumes after short steps at the destination");
+    jumping.rebuild({31.25F, 64, 0}, 5, lane, retire, ready);
+    jumping.rebuild({32.25F, 64, 0}, 6, lane, retire, ready);
+    require(jumping.lastScanned() < lane.size() && jumping.positions().front().x == 32,
+            "a faster step expands the shortlist without dropping newly nearest frames");
+
+    frame::Selection          stable;
+    std::map<BlockPos, Entry> pair{{{-1, 64, 0}, {}}, {{0, 64, 0}, {}}};
+    stable.rebuild({-0.1F, 64, 0}, 23, pair, retire, ready);
+    stable.settle();
+    const auto idle = stable.rebuild({0.1F, 64, 0}, 24, pair, retire, ready);
+    require(!stable.needsVisit(24) && !idle[0] && !idle[1] && stable.positions().front().x == 0,
+            "a settled reorder without a membership change borrows no nodes");
+    const auto due = stable.rebuild({0.2F, 64, 0}, 25, pair, retire, ready);
+    require(stable.needsVisit(25) && due[0] && due[1], "verification still borrows all selected rows on schedule");
+
+    // A short move swaps the two frames crossing the 32-block boundary. A stationary
+    // maintenance pass must use the new feet, not the anchor that built the shortlist.
+    constexpr BlockPos        left{-32, 64, 0}, right{32, 64, 0};
+    constexpr Point           west{0.25F, 64.5F, 0.5F}, east{0.75F, 64.5F, 0.5F};
+    std::map<BlockPos, Entry> edges{{left, {}}, {right, {}}};
+    frame::Selection          selection;
+    selection.rebuild(west, 57, edges, retire, ready);
+    require(selection.positions().size() == 1 && selection.positions().front() == left, "west edge in range");
+    selection.rebuild(east, 58, edges, retire, ready);
+    require(selection.positions().size() == 1 && selection.positions().front() == right && selection.needsPrune(60),
+            "a candidate outside the anchor radius can enter within one stride");
+    selection.prune(60, edges, [&](BlockPos pos) {
+        require(pos == left, "maintenance probes only the currently out-of-range frame");
+        return false;
+    });
+    selection.rebuild(west, 61, edges, retire, ready);
+    require(edges.size() == 1 && edges.contains(right) && selection.positions().empty(),
+            "a pruned position never returns from a stale shortlist");
+    edges.at(right).retry_at = 64;
+    selection.invalidate();
+    selection.rebuild(west, 62, edges, retire, ready);
+    selection.rebuild(east, 63, edges, retire, ready);
+    require(selection.positions().empty() && selection.needsRanking(east, 64),
+            "crossing the radius during cooldown preserves the retry deadline");
+    selection.rebuild(east, 64, edges, retire, ready);
+    require(selection.positions().size() == 1 && selection.positions().front() == right, "cooldown expires exactly");
+}
+
 void testFrameDisplays() {
     using namespace leviskull;
     testFixedPivot();

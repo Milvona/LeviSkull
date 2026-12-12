@@ -146,7 +146,9 @@ AppearanceView readSkin(Reader& in, const ActorUuid& source, bool stored = false
         constexpr std::uint32_t kCapePiece = 25; // Persona::PieceType in 2225.
         if (type == kCapePiece) {
             if (!cape->filtered) {
-                cape->filtered.emplace(piece_bytes.substr(0, piece_bytes.size() - start.size()));
+                auto& after = cape->filtered.emplace(after_full.substr(0, 5));
+                after.push_back('\0'); // Fill in the retained count after reading all pieces.
+                after.append(piece_bytes.substr(0, piece_bytes.size() - start.size()));
             }
         } else {
             ++cape->kept;
@@ -295,21 +297,60 @@ bool validStoredPersona(std::string_view key, std::string_view wire) {
     return storedPersona(key, wire).has_value();
 }
 
-std::optional<PersonaSnapshot> readStoredPersona(std::string_view key, std::string_view wire) {
+std::string PersonaPatch::apply(std::string_view source) const {
+    std::string result;
+    result.reserve(edges.size() + length);
+    result.append(edges, 0, prefix);
+    result.append(source.substr(offset, length));
+    result.append(edges, prefix);
+    return result;
+}
+
+std::optional<PersonaProjection> projectPersona(std::string_view key, std::string_view wire, bool masked) {
     CapeProjection cape;
     const auto     source = storedPersona(key, wire, &cape);
     if (!source) {
         return std::nullopt;
     }
-    PersonaSnapshot result{std::string(wire), std::nullopt};
-    if (cape.filtered) {
-        std::string after(source->after_full_id.substr(0, 5));
-        // At least one cape was removed; the retained count fits in one VarUInt byte.
-        after.push_back(static_cast<char>(cape.kept));
-        after.append(*cape.filtered);
-        after.append(source->after_full_id.substr(cape.pieces_end));
-        const auto id       = avatarSkinId(source->before_full_id, after, true);
-        result.without_cape = protocol::serializePersonaSkin(source->before_full_id, after, id);
+    if (!cape.filtered) {
+        return PersonaProjection{std::string(wire), nullptr};
+    }
+
+    auto& after = *cape.filtered;
+    // At least one cape was removed; the retained count fits in one VarUInt byte.
+    static_assert(kPieceLimit <= 128);
+    after[5] = static_cast<char>(cape.kept);
+    after.append(source->after_full_id.substr(cape.pieces_end));
+    const auto before         = source->before_full_id;
+    const auto id             = avatarSkinId(before, after, true);
+    const auto originalPrefix = static_cast<std::size_t>(before.data() - wire.data());
+    static_assert(kSkinKeySize < 128); // Newly serialized IDs always have a one-byte VarUInt.
+    constexpr auto animatedPrefix = 1 + kSkinKeySize;
+
+    auto patch    = std::make_unique<PersonaPatch>();
+    patch->length = before.size();
+    if (masked) {
+        patch->prefix = animatedPrefix;
+        patch->offset = originalPrefix;
+        patch->edges  = protocol::serializePersonaSkin({}, after, id);
+        return PersonaProjection{std::string(wire), std::move(patch)};
+    }
+    patch->prefix = originalPrefix;
+    patch->offset = animatedPrefix;
+    patch->edges.reserve(wire.size() - before.size());
+    patch->edges.append(wire.substr(0, originalPrefix));
+    patch->edges.append(wire.substr(originalPrefix + before.size()));
+    return PersonaProjection{protocol::serializePersonaSkin(before, after, id), std::move(patch)};
+}
+
+std::optional<PersonaSnapshot> readStoredPersona(std::string_view key, std::string_view wire) {
+    auto projected = projectPersona(key, wire, true);
+    if (!projected) {
+        return std::nullopt;
+    }
+    PersonaSnapshot result{std::move(projected->wire), std::nullopt};
+    if (projected->alternate) {
+        result.without_cape = projected->alternate->apply(result.wire);
     }
     return result;
 }

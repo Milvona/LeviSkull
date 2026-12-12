@@ -1,12 +1,15 @@
 #include "StandFixture.h"
 #include "appearance/Appearance.h"
 #include "appearance/SkinKey.h"
+#include "display/FramePose.h"
 #include "display/StandAnimation.h"
 #include "display/StandDisplay.h"
 #include "display/StandFit.h"
 #include "display/Wear.h"
+#include "protocol/Packets.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -171,6 +174,90 @@ void testOverlay() {
     const auto removed = renderer.take();
     check(removed.size() == 1 && removed[0].kind == EventKind::Remove && !renderer.sample(runtime),
           "the visible lifetime ends on the real stand's unique ID");
+}
+
+void testDelta() {
+    using namespace leviskull;
+    using Id                          = protocol::PacketId;
+    constexpr ActorId firstActor      = ActorId{1} << 61;
+    const auto        standExpression = framePoseExpression();
+    const auto        frameExpression = frame::orientationExpression();
+    for (const ActorId actor : std::array<ActorId, 6>{1, 127, 128, 16383, 16384, firstActor}) {
+        const auto expect = [&](const protocol::Packet& packet,
+                                std::string_view        name,
+                                std::string_view        controller,
+                                std::string_view        expression = "0") {
+            Wire wire;
+            wire.data(name);
+            wire.data("default");
+            wire.data(expression);
+            wire.little(13, 4);
+            wire.data(controller);
+            wire.real(0);
+            wire.uvar(1);
+            wire.uvar(static_cast<std::uint64_t>(actor));
+            check(packet.id == Id::AnimateEntity && packet.payload == wire.bytes, "track bytes and actor width");
+        };
+        const auto tracks = protocol::animatePersonaHead(actor);
+        expect(tracks[0], "animation.horse.baby_transform", "__runtime_controller");
+        expect(tracks[1], "animation.horse.v2.baby_transform", "esk_fit_a");
+        expect(tracks[2], "animation.horse.v2.baby_transform", "esk_fit_b");
+        constexpr auto axes = "animation.ender_dragon.neck_head_movement";
+        expect(protocol::orientStandHead(actor), axes, "esk_stand_axes", standExpression);
+        expect(protocol::orientFramedHead(actor), axes, "esk_frame_axes", frameExpression);
+    }
+
+    constexpr std::uint64_t        runtime  = 900;
+    const auto                     carrier  = spawn(runtime, -900, 0, "minecraft:armor_stand", 1.0F);
+    const auto                     key      = "lsk1:p:" + std::string(64, 'd');
+    const auto                     original = armor(runtime, SkinTag::String, false, false, key, -967);
+    const auto                     hidden   = armor(runtime, SkinTag::Absent, true);
+    StandDisplay                   display;
+    std::array<StandClientId, 128> viewers{};
+    for (std::size_t i = 0; i < viewers.size(); ++i) {
+        const auto viewer = viewers[i] = i + 1;
+        display.join(viewer);
+        check(display.observe(viewer, AddActor, carrier, {}).seen
+                  && !display.observe(viewer, MobArmorEquipment, original, {}).replacement
+                  && !display.observe(viewer, MobArmorEquipment, original, {}).replacement,
+              "a repeated descriptor must not mask a pending preload");
+    }
+    ActorId     next  = firstActor;
+    const auto  skin  = std::make_shared<const std::string>("stand fixture");
+    std::size_t shown = 0;
+    for (int tick = 0; tick < 54; ++tick) {
+        display.refresh(
+            viewers,
+            [&](std::string_view) { return skin; },
+            next,
+            [&](StandClientId, const protocol::Packet& packet) { shown += packet.id == Id::MobArmorEquipment; });
+    }
+    check(shown == viewers.size(), "all recipients reached their own mask deadline");
+    std::vector<protocol::Packet> sent;
+    const StandDisplay::Send      send = [&](const protocol::Packet& packet) { sent.push_back(packet); };
+    for (int repeat = 0; repeat < 128; ++repeat) {
+        for (const auto viewer : viewers) {
+            const auto overlay = display.observe(viewer, MobArmorEquipment, original, send);
+            check(overlay.seen && overlay.replacement == hidden, "each vanilla repeat still needs its own mask");
+        }
+    }
+    auto changed = original;
+    auto updated = hidden;
+    for (auto* slots : {&changed, &updated}) {
+        (*slots)[slots->size() - 32] = 1; // Non-empty chest descriptor after the head.
+        (*slots)[slots->size() - 30] = 1;
+    }
+    check(display.observe(1, MobArmorEquipment, changed, send).replacement == updated
+              && display.observe(1, MobArmorEquipment, changed, send).replacement == updated
+              && display.observe(2, MobArmorEquipment, original, send).replacement == hidden && sent.empty()
+              && !display.needsClients(),
+          "same key but different armor must update exactly one viewer without restarting tracks");
+    check(!display.observe(1, MobArmorEquipment, changed.substr(0, changed.size() - 1), send).replacement
+              && !sent.empty() && sent.back().id == Id::MobArmorEquipment && sent.back().payload == changed,
+          "malformed updates restore the latest complete descriptor");
+    check(!display.observe(1, MobArmorEquipment, changed, send).replacement
+              && display.observe(2, MobArmorEquipment, original, send).replacement == hidden,
+          "retiring one mask invalidates only that observer's overlay");
 }
 
 void testDisplay() {
@@ -576,13 +663,29 @@ void testTrace() {
     const auto            turn  = leviskull::protocol::previewYaw(44, -90.0F);
     for (std::size_t i = 0; i < moves; ++i) {
         const auto live = render.move(true, turn.payload);
-        check(live.seen && live.runtime == 44 && live.sample && live.sample->root && live.sample->root->yaw == 270.F,
-              "the render path returns the updated stand state directly");
+        check(live.seen && live.runtime == 44 && live.sample && live.sample->root && live.sample->root->yaw == 270.F
+                  && live.rotationChanged == (i == 0),
+              "only the first of identical turns needs rider work");
         capture.feed(MoveActorDelta, turn.payload);
     }
     check(capture.events().size() == moves && capture.stats().delta_moves == moves && render.events().empty()
               && render.stats().delta_moves == 0 && capture.find(44)->root->yaw == render.find(44)->root->yaw,
           "the same 128 live moves update the stand with zero diagnostic events or counter writes");
+    const auto pose = update(44, 4);
+    for (std::size_t i = 0; i < moves; ++i) {
+        render.feed(SetActorData, pose);
+        capture.feed(SetActorData, pose);
+    }
+    check(render.events().size() == 1 && render.find(44)->metadata.pose == 4 && capture.stats().data == moves,
+          "only the rendering trace suppresses unchanged pose and scale events");
+    Wire hit;
+    hit.uvar(44);
+    leviskull::tests::stand::sections(hit, 4, 1.25F, 7);
+    hit.uvar(12);
+    render.feed(SetActorData, hit.bytes);
+    const auto firstHit = render.find(44)->hurt_sequence;
+    render.feed(SetActorData, hit.bytes);
+    check(render.events().size() == 3 && render.find(44)->hurt_sequence > firstHit, "equal hits restart the timer");
 }
 
 void testMotionReference() {
@@ -827,13 +930,16 @@ int main(int argc, char** argv) {
             testStandSchedule();
         } else if (mode == "active") {
             testActiveStand();
+        } else if (mode == "delta") {
+            testDelta();
         } else if (mode == "motion") {
             testMotionReference();
         } else if (mode == "fit") {
             testCalibration();
         } else {
-            throw std::invalid_argument("Select wire, lifecycle, overlay, display, schedule, active, motion, fit, or "
-                                        "golden <fixture directory>.");
+            throw std::invalid_argument(
+                "Select wire, lifecycle, overlay, display, schedule, active, delta, motion, fit, or "
+                "golden <fixture directory>.");
         }
         return 0;
     } catch (const std::exception& error) {

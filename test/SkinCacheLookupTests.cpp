@@ -1,10 +1,14 @@
+#include "SkinFixture.h"
+#include "appearance/Appearance.h"
 #include "appearance/BedrockModel.h"
 #include "appearance/ClassicSkin.h"
 #include "appearance/SkinKey.h"
+#include "protocol/Packets.h"
 #include "storage/SkinCache.h"
 #include "storage/Store.h"
 
 #include <array>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -53,4 +57,78 @@ void testSkinCacheLookup() {
     const auto reloadedModel = cache.get(store, *modelKey);
     require(reloadedModel && reloadedModel != previousModel && std::holds_alternative<HeadModel>(*reloadedModel),
             "skipping a warm model does not grant it an LRU touch");
+}
+
+void testSkinProjection() {
+    using namespace leviskull;
+    Store      store(":memory:");
+    const auto original = test::personaFixture(512 * 1024);
+    const auto stripped = test::personaFixture(512 * 1024, false);
+    const auto key      = store.savePersona(original);
+    const auto plainKey = store.savePersona(stripped);
+    require(key && plainKey && *key != *plainKey, "save separate masked and cape-free fixtures");
+    const auto maskedWire   = protocol::serializePersonaSkin(original, *key);
+    const auto animatedWire = protocol::serializePersonaSkin(stripped, *plainKey);
+    const auto both         = maskedWire.size() + animatedWire.size();
+    const auto compact      = both - original.before_full_id.size();
+    for (bool maskedFirst : {false, true}) {
+        SkinCache  cache;
+        const auto first = cache.get(store, *key, maskedFirst);
+        require(first && std::get<PersonaVisual>(*first).wire == (maskedFirst ? maskedWire : animatedWire)
+                    && cache.bytes() == compact,
+                "one requested form stores the shared geometry just once");
+        cache.noticeSaved(*key);
+        require(cache.get(store, *key, maskedFirst) == first, "one pending form is not a negative cache hit");
+        const auto animated = cache.animated(store, *key);
+        const auto masked   = cache.get(store, *key);
+        require(animated && *animated == animatedWire && masked && std::get<PersonaVisual>(*masked).wire == maskedWire
+                    && cache.bytes() == both && cache.size() == 1,
+                "first use expands only the other form and preserves exact IDs, pieces and wire bytes");
+        require(cache.animated(store, *key) == animated && cache.get(store, *key) == masked,
+                "repeated mixed placement and wear reuse both forms");
+        cache.clear();
+        require(*animated == animatedWire && std::get<PersonaVisual>(*masked).wire == maskedWire && cache.bytes() == 0
+                    && cache.size() == 0,
+                "both retained forms survive cache clear");
+    }
+
+    SkinCache  tight(2, compact);
+    const auto retained = tight.animated(store, *key);
+    const auto uncached = tight.get(store, *key);
+    require(retained && uncached && std::get<PersonaVisual>(*uncached).wire == maskedWire && tight.bytes() == compact
+                && tight.animated(store, *key) == retained,
+            "over-budget expansion keeps the compact entry and returns an independently owned wire");
+    const auto plain = tight.get(store, *plainKey);
+    require(plain && tight.animated(store, *plainKey).get() == &std::get<PersonaVisual>(*plain).wire
+                && tight.bytes() == animatedWire.size() && *retained == animatedWire,
+            "a cape-free asset shares both forms; evicted aliases remain valid");
+
+    const auto other = store.savePersona(test::personaFixture(512 * 1024, true, 'q'));
+    SkinCache  expanding(2, 2 * compact);
+    require(other && expanding.animated(store, *other) && expanding.animated(store, *key) && expanding.size() == 2,
+            "two compact entries fit the budget");
+    require(expanding.get(store, *other) && expanding.size() == 1 && expanding.bytes() == both,
+            "expanding the older entry touches it and evicts the other key");
+    auto damaged = maskedWire;
+    damaged[damaged.size() / 2] ^= 1;
+    require(!projectPersona(*key, damaged, true) && !projectPersona(*key, damaged, false),
+            "both projections reject changed stored content");
+
+    std::array<std::string, 64>                        keys;
+    std::array<std::shared_ptr<const std::string>, 64> wires;
+    SkinCache                                          many;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const auto saved = store.savePersona(test::personaFixture(65536, true, static_cast<char>(i)));
+        require(saved.has_value(), "save stress asset");
+        keys[i]  = *saved;
+        wires[i] = many.animated(store, *saved);
+        require(wires[i] && wires[i]->size() > 65536, "load stress asset");
+    }
+    for (std::size_t observer = 0; observer < 128; ++observer) {
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            require(many.animated(store, keys[i]) == wires[i], "all observers borrow the exact same animation wire");
+        }
+    }
+    require(many.size() == keys.size() && many.bytes() < keys.size() * (65536 + 1024),
+            "large animated-only audience holds one geometry per skin");
 }

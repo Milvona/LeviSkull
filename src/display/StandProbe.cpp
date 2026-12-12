@@ -567,15 +567,23 @@ void Trace::feed(int packet, std::string_view payload) {
         auto data = metadata(in);
         properties(in);
         const auto wire_tick = in.var<std::uint64_t>();
-        const bool known     = mVisible.contains(runtime);
-        Event      event{EventKind::Data, mTick, mSequence, runtime};
+        const auto current   = mVisible.find(runtime);
+        const bool known     = current != mVisible.end();
         if (!in.ok() || in.left() != 0) {
             if (known) {
-                route(std::move(event)); // Unreadable, not an explicit pose reset.
+                route({EventKind::Data, mTick, mSequence, runtime}); // Unreadable, not an explicit pose reset.
             }
             return;
         }
         if (data.pose || (known && (data.scale || data.hurt))) {
+            // Equal hurt values are still new events: the rider countdown must restart.
+            if (known && !capturesDiagnostics() && !data.hurt) {
+                const auto& previous = current->second.metadata;
+                if ((!data.pose || data.pose == previous.pose) && (!data.scale || data.scale == previous.scale)) {
+                    return;
+                }
+            }
+            Event event{EventKind::Data, mTick, mSequence, runtime};
             event.metadata  = data;
             event.wire_tick = wire_tick;
             route(std::move(event));
@@ -610,9 +618,12 @@ MoveObservation Trace::move(bool delta, std::string_view payload) {
         return {.seen = seen};
     }
 
-    auto& sample = it->second;
-    auto  motion = readMotion(in, delta);
+    auto& sample          = it->second;
+    auto  motion          = readMotion(in, delta);
+    bool  rotationChanged = false;
     if (motion && sample.root) {
+        rotationChanged = (motion->pitch && *motion->pitch != sample.root->pitch)
+                          || (motion->yaw && *motion->yaw != sample.root->yaw);
         applyMotion(*sample.root, *motion);
     }
     if (capturesDiagnostics()) {
@@ -625,7 +636,7 @@ MoveObservation Trace::move(bool delta, std::string_view payload) {
         }
         emit(std::move(event));
     }
-    return {.seen = true, .runtime = *runtime, .sample = &sample};
+    return {.seen = true, .runtime = *runtime, .sample = &sample, .rotationChanged = rotationChanged};
 }
 
 void Trace::animationRequests(std::string_view payload) {

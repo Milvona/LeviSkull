@@ -72,7 +72,13 @@ private:
         std::uint64_t                retry_at         = 0;
         bool                         waitingForSample = false;
 
-        [[nodiscard]] std::uint64_t deadline() const noexcept;
+        [[nodiscard]] std::uint64_t              deadline() const noexcept;
+        [[nodiscard]] std::optional<std::string> replacement() const {
+            if (visual && visual->shown) {
+                return slot.hidden_head;
+            }
+            return {};
+        }
     };
 
     struct Audience {
@@ -88,7 +94,11 @@ private:
     static void retire(const Send& send, Entry& entry, bool restore);
     void        sync(const Send& send, Visual& visual, const standprobe::StandSample& sample);
     void        reconcileObserved(const Send& send, Entry& entry, const standprobe::StandSample* sample);
-    void        refreshAudience(const Send& send, Audience& audience, const LoadSkin& load_skin, ActorId& next_actor);
+    void        refreshAudience(const Send&           send,
+                                Audience&             audience,
+                                const LoadSkin&       load_skin,
+                                ActorId&              next_actor,
+                                protocol::SpawnBatch& batch);
     void        expireAudiences();
     void        schedule(Audience& audience) noexcept;
 

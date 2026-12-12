@@ -24,6 +24,16 @@ class SkinKeyView;
 
 using StoredSkin = std::variant<ClassicSkin, PersonaSnapshot, HeadModel>;
 
+struct ClassicVisual {
+    std::string wire;
+};
+
+struct PersonaVisual {
+    std::string wire;
+};
+
+using SkinVisual = std::variant<ClassicVisual, PersonaVisual, HeadModel>;
+
 inline constexpr auto kStoreFilename      = "leviskull.sqlite3";
 inline constexpr int  kStoreApplicationId = 0x4c534b4c; // LSKL
 inline constexpr int  kStoreRevision      = 1;          // Independent of the plugin version.
@@ -54,8 +64,9 @@ private:
         void operator()(sqlite3* db) const noexcept;
     };
     struct Queries;
-    [[nodiscard]] std::optional<StoredSkin> loadSkin(SkinKeyView key) const;
-    void                                    writeSkin(std::string_view key, std::string_view payload);
+    [[nodiscard]] std::optional<SkinVisual>
+         loadVisual(SkinKeyView key, bool masked, std::unique_ptr<PersonaPatch>& alternate) const;
+    void writeSkin(std::string_view key, std::string_view payload);
 
     std::unique_ptr<sqlite3, CloseDatabase> mDb;
     std::unique_ptr<Queries>                mQueries;

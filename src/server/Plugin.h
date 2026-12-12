@@ -175,7 +175,7 @@ private:
     void               onBlockChanged(ll::event::BlockChangedEvent& event);
     void               commitPending();
     static void        clearView(const Player& viewer, Viewer& state);
-    void               refreshViewer(const Player& player, Viewer& state);
+    void               refreshViewer(const Player& player, Viewer& state, protocol::SpawnBatch& batch);
     void               readHelmet(const Player& player, HelmetWear& state);
     static void        removeWear(const Player& player, const WearActor& actor);
     static void        clearWear(const Player& player, Viewer& state);

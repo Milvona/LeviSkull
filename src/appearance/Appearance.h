@@ -2,6 +2,8 @@
 
 #include "world/Head.h"
 
+#include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -42,6 +44,22 @@ struct PersonaSnapshot {
     [[nodiscard]] const std::string& animated() const noexcept { return without_cape ? *without_cape : wire; }
 };
 
+// The bytes between the two IDs (including textures and geometry) never change
+// when filtering a cape. Keep only the other form's prefix and suffix until used.
+struct PersonaPatch {
+    std::string edges;
+    std::size_t prefix;
+    std::size_t offset;
+    std::size_t length;
+
+    [[nodiscard]] std::string apply(std::string_view source) const;
+};
+
+struct PersonaProjection {
+    std::string                   wire;
+    std::unique_ptr<PersonaPatch> alternate;
+};
+
 // Returned views borrow the packet. No identity or trust data is retained in a preview.
 [[nodiscard]] std::optional<std::vector<AppearanceView>> readAppearances(protocol::PacketId id,
                                                                          std::string_view   payload);
@@ -49,6 +67,7 @@ struct PersonaSnapshot {
 [[nodiscard]] AvatarAppearance                           previewAppearance(const AppearanceView& source);
 [[nodiscard]] std::string avatarSkinId(std::string_view before, std::string_view after, bool persona);
 [[nodiscard]] bool        validStoredPersona(std::string_view key, std::string_view wire);
-[[nodiscard]] std::optional<PersonaSnapshot> readStoredPersona(std::string_view key, std::string_view wire);
+[[nodiscard]] std::optional<PersonaProjection> projectPersona(std::string_view key, std::string_view wire, bool masked);
+[[nodiscard]] std::optional<PersonaSnapshot>   readStoredPersona(std::string_view key, std::string_view wire);
 
 } // namespace leviskull

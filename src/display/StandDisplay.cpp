@@ -207,7 +207,7 @@ StandDisplay::observe(StandClientId id, int packet, std::string_view payload, co
             return {};
         }
         audience.last_packet = mTick;
-        if (motion.sample) {
+        if (motion.rotationChanged) {
             if (const auto entry = audience.entries.find(motion.runtime); entry != audience.entries.end()) {
                 const auto previous = entry->second.deadline();
                 reconcileObserved(send, entry->second, motion.sample);
@@ -232,6 +232,16 @@ StandDisplay::observe(StandClientId id, int packet, std::string_view payload, co
         }
     } finish{*this, audience};
     audience.trace.advanceTo(mTick);
+    if (packet == MobArmorEquipment && !audience.entries.empty()) {
+        // The full descriptor was validated for this recipient. Even a non-head slot
+        // or a stack identity change must take the regular decode and restore path.
+        if (const auto owner = protocol::armorOwnerRuntimeId(payload)) {
+            const auto entry = audience.entries.find(*owner);
+            if (entry != audience.entries.end() && payload == entry->second.slot.original) {
+                return {.seen = true, .replacement = entry->second.replacement()};
+            }
+        }
+    }
     audience.trace.feed(packet, payload);
     std::optional<std::string> replacement;
     for (auto& record : audience.trace.events()) {
@@ -272,8 +282,8 @@ StandDisplay::observe(StandClientId id, int packet, std::string_view payload, co
             } else {
                 auto& head = entry->second;
                 head.slot  = std::move(*record.equipment);
-                if (!record.before_spawn && packet == MobArmorEquipment && head.visual && head.visual->shown) {
-                    replacement = head.slot.hidden_head;
+                if (!record.before_spawn && packet == MobArmorEquipment) {
+                    replacement = head.replacement();
                 }
             }
         } else if (entry != audience.entries.end()) {
@@ -285,10 +295,8 @@ StandDisplay::observe(StandClientId id, int packet, std::string_view payload, co
     return {.seen = true, .replacement = std::move(replacement)};
 }
 
-void StandDisplay::refreshAudience(const Send&     send,
-                                   Audience&       audience,
-                                   const LoadSkin& load_skin,
-                                   ActorId&        next_actor) {
+void StandDisplay::refreshAudience(
+    const Send& send, Audience& audience, const LoadSkin& load_skin, ActorId& next_actor, protocol::SpawnBatch& batch) {
     bool spawned = false;
     for (auto& [runtime, entry] : audience.entries) {
         if (entry.deadline() > mTick || (spawned && !entry.visual)) {
@@ -313,10 +321,11 @@ void StandDisplay::refreshAudience(const Send&     send,
                     0.0F,
                     root.yaw};
                 const WearActor actor{randomActorUuid(), next_actor++};
-                auto            packets    = protocol::spawnWornPersona(actor.uuid, actor.id, origin, *skin);
+                const auto&     list       = batch.list(actor.uuid, actor.id, skin);
+                auto            add        = protocol::addWornPersona(actor.uuid, actor.id, origin);
                 entry.visual               = Visual{actor, mTick, root.yaw, sample->unique};
-                entry.visual->spawn_packet = std::move(packets[1]);
-                emit(send, packets[0]); // Preload PlayerList skin before AddPlayer on a cold client.
+                entry.visual->spawn_packet = std::move(add);
+                emit(send, list); // Preload PlayerList skin before AddPlayer on a cold client.
                 spawned = true;
                 continue;
             }
@@ -347,10 +356,7 @@ void StandDisplay::refreshAudience(const Send&     send,
                     emit(send, packet);
                 }
                 sync(send, visual, *sample);
-                static const auto expression = framePoseExpression();
-                emit(send,
-                     protocol::playAnimation(
-                         visual.actor.id, "animation.ender_dragon.neck_head_movement", "esk_stand_axes", expression));
+                emit(send, protocol::orientStandHead(visual.actor.id));
                 // If this send fails after masking the client, retirement restores the original descriptor.
                 visual.shown = true;
                 emit(send, {protocol::PacketId::MobArmorEquipment, entry.slot.hidden_head});
@@ -376,10 +382,11 @@ void StandDisplay::refresh(std::span<const StandClientId> viewers,
     if (!mDeadlines.ready()) {
         return;
     }
+    protocol::SpawnBatch batch;
     for (const auto id : viewers) {
         if (const auto it = mViewers.find(id); it != mViewers.end() && it->second.refreshAt <= mTick) {
             refreshAudience(
-                [&](const protocol::Packet& packet) { send(id, packet); }, it->second, load_skin, next_actor);
+                [&](const protocol::Packet& packet) { send(id, packet); }, it->second, load_skin, next_actor, batch);
             schedule(it->second);
         }
     }

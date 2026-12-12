@@ -38,13 +38,17 @@
 
 void testFrameDisplays();
 void testFrameSelection();
+void testFrameMovement();
 void testSkinCacheLookup();
+void testSkinProjection();
 
 namespace leviskull::tests {
 void testBlockRoundCache();
 void testNearbyPruning();
 void testHeadChangeBatch();
 void testHeadTransaction();
+void testSpawnBatch();
+void testSpawnRollback();
 } // namespace leviskull::tests
 
 namespace {
@@ -1371,24 +1375,26 @@ void testWearSelection() {
     using namespace leviskull;
     const WearClient<int>        viewer{101, 7, 0, {0, 64, 0}};
     const WearPose               pose{{0, 65.5F, 0}, 0, 0};
+    const auto                   skin = std::make_shared<const std::string>("skin");
     std::vector<ActiveWear<int>> active{
-        {viewer, {1, pose, "self"}},
-        {{102, 7, 0, viewer.feet}, {1, pose, "same connection"}},
-        {{103, 8, 1, viewer.feet}, {1, pose, "another dimension"}},
-        {{104, 8, 0, {25, 64, 0}}, {1, pose, "too far"}},
-        {{105, 8, 0, viewer.feet}, {1, pose, "not tracked"}},
+        {viewer, {1, pose, skin}},
+        {{102, 7, 0, viewer.feet}, {1, pose, skin}},
+        {{103, 8, 1, viewer.feet}, {1, pose, skin}},
+        {{104, 8, 0, {25, 64, 0}}, {1, pose, skin}},
+        {{105, 8, 0, viewer.feet}, {1, pose, skin}},
     };
     std::unordered_set<std::uint64_t> known{101, 102, 103, 104};
     for (const auto id : {25ULL, 27ULL, 25ULL, 28ULL, 23ULL, 24ULL, 21ULL, 29ULL, 26ULL, 22ULL}) {
         known.insert(id);
-        active.push_back({{id, 8, 0, viewer.feet}, {id, pose, "visible"}});
+        active.push_back({{id, 8, 0, viewer.feet}, {id, pose, skin}});
     }
     std::span<const ActiveWear<int>>       candidates = active;
     const auto                             selected   = selectWearTargets(viewer, candidates, 24.0F * 24.0F, known);
     constexpr std::array<std::uint64_t, 8> expected{21, 23, 24, 25, 26, 27, 28, 29};
     require(selected.full() && std::ranges::equal(selected.entries(), expected, {}, &WearTargets::Entry::first),
             "select the first eight eligible distinct owners in traversal order, then spawn in runtime ID order");
-    require(selected.find(25) && selected.find(25)->revision == 25 && !selected.find(101) && !selected.find(22),
+    require(selected.find(25) == &active[5].target && selected.find(25)->revision == 25 && !selected.find(101)
+                && !selected.find(22),
             "lookup uses the real owner's ID only and respects the cap");
     const auto unknown = selectWearTargets(viewer, candidates, 24.0F * 24.0F, std::unordered_set<std::uint64_t>{});
     require(unknown.entries().empty(), "no fake actors without a tracked real actor");
@@ -1409,7 +1415,7 @@ void testWearSelection() {
     grouped.clear();
     require(grouped.empty() && grouped.inDimension(0).empty() && grouped.inDimension(1).empty(),
             "clear removes all sources from the preceding tick");
-    grouped.add({{55, 10, -1, viewer.feet}, {1, pose, "new tick"}});
+    grouped.add({{55, 10, -1, viewer.feet}, {1, pose, skin}});
     require(grouped.inDimension(-1).size() == 1 && grouped.inDimension(0).empty(),
             "reused buckets cannot expose old sources or dimensions");
 }
@@ -1444,7 +1450,7 @@ void testWear() {
             "RemoveActor is signed unique ID, not a MovePlayer runtime ID");
 
     WearView                              view;
-    std::optional<WearTarget>             target{WearTarget{1, *pose, "skin"}};
+    std::optional<WearTarget>             target{WearTarget{1, *pose, std::make_shared<const std::string>("skin")}};
     std::vector<std::pair<char, ActorId>> events;
     auto                                  next = id;
     const auto                            run  = [&](std::uint64_t tick, std::uint64_t viewer = 334) {
@@ -1602,6 +1608,9 @@ int main(int argc, char** argv) {
         {"store_format", testStoreFormat},
         {"skin_cache", testSkinCache},
         {"skin_cache_lookup", ::testSkinCacheLookup},
+        {"skin_projection", ::testSkinProjection},
+        {"spawn_batch", leviskull::tests::testSpawnBatch},
+        {"spawn_rollback", leviskull::tests::testSpawnRollback},
         {"outbound_wire", testOutboundWire},
         {"view", testView},
         {"wear", testWear},
@@ -1619,6 +1628,7 @@ int main(int argc, char** argv) {
         {"classic_animation_wire", levi_tests::classic::testClassicAnimationWire},
         {"frames", ::testFrameDisplays},
         {"frame_selection", ::testFrameSelection},
+        {"frame_movement", ::testFrameMovement},
         {"java", testJava},
         {"remote_io", testRemoteIo},
         {"bedrock_lookup", testBedrockLookup},

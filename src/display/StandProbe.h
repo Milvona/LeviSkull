@@ -131,9 +131,10 @@ struct Stats {
 enum class TraceMode { Capture, CaptureWithOverlay, Render };
 
 struct MoveObservation {
-    bool               seen    = false; // An untracked runtime never keeps a recipient session alive.
-    std::uint64_t      runtime = 0;
-    const StandSample* sample  = nullptr; // Borrowed until the next observation of this trace.
+    bool               seen            = false; // An untracked runtime never keeps a recipient session alive.
+    std::uint64_t      runtime         = 0;
+    const StandSample* sample          = nullptr; // Borrowed until the next observation of this trace.
+    bool               rotationChanged = false;   // Passenger follows carrier position without a rider packet.
 };
 
 // One observer's outbound stream. A missing field is different from an explicit zero or an unreadable packet.

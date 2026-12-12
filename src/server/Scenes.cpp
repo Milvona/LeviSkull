@@ -1,6 +1,7 @@
 #include "Plugin.h"
 #include "ServerMessages.h"
 #include "appearance/Appearance.h"
+#include "display/Spawn.h"
 #include "display/StandProbe.h"
 #include "protocol/FrameWire.h"
 #include "protocol/Packets.h"
@@ -251,7 +252,7 @@ void LeviSkull::clearView(const Player& viewer, Viewer& state) {
     state.view.clear([&viewer](const HeadActor& actor) { removeHeadActor(viewer, actor); });
 }
 
-void LeviSkull::refreshViewer(const Player& player, Viewer& state) {
+void LeviSkull::refreshViewer(const Player& player, Viewer& state, protocol::SpawnBatch& batch) {
     auto&     dimension = player.getDimension();
     const int dim       = dimension.getDimensionId();
     state.dimension     = dim;
@@ -277,31 +278,29 @@ void LeviSkull::refreshViewer(const Player& player, Viewer& state) {
             if (mSceneBlocks.kind(region, dim, pos) != BlockKind::Head) {
                 return std::nullopt;
             }
-            const auto skin = mSkins.get(*mStore, head.skin_key);
+            const auto skin = mSkins.get(*mStore, head.skin_key, state.head_mask);
             if (!skin) {
                 return std::nullopt;
             }
             const auto uuid = randomActorUuid();
+            const auto emit = [&](const protocol::Packet& packet) { send(player, packet); };
             if (const auto* model = std::get_if<HeadModel>(skin.get())) {
-                for (const auto& packet : protocol::spawnModel(uuid,
-                                                               actor,
-                                                               modelPosition(pos, head.facing),
-                                                               head.facing.yaw,
-                                                               head.skin_key,
-                                                               *model,
-                                                               protocol::kSkinEngineVersion)) {
-                    send(player, packet);
-                }
+                const auto packets = protocol::spawnModel(uuid,
+                                                          actor,
+                                                          modelPosition(pos, head.facing),
+                                                          head.facing.yaw,
+                                                          head.skin_key,
+                                                          *model,
+                                                          protocol::kSkinEngineVersion);
+                sendSpawn(uuid, actor, packets[0], packets[1], emit);
                 return HeadActor{actor, mFrame + 2, uuid};
             }
-            const auto* persona = std::get_if<PersonaSnapshot>(skin.get());
+            const auto* persona = std::get_if<PersonaVisual>(skin.get());
             const bool  masked  = persona && state.head_mask;
-            const auto& wire =
-                persona ? (masked ? persona->wire : persona->animated()) : std::get<ClassicVisual>(*skin).wire;
-            const auto mode = masked ? protocol::PersonaPlacement::Masked : protocol::PersonaPlacement::Animated;
-            for (const auto& packet : protocol::spawnPlacedPersona(uuid, actor, pos, head.facing, wire, mode)) {
-                send(player, packet);
-            }
+            const auto& wire    = persona ? persona->wire : std::get<ClassicVisual>(*skin).wire;
+            const auto  mode    = masked ? protocol::PersonaPlacement::Masked : protocol::PersonaPlacement::Animated;
+            const auto  add     = protocol::addPlacedPersona(uuid, actor, pos, head.facing, mode);
+            sendSpawn(uuid, actor, batch.list(uuid, actor, {skin, &wire}), add, emit);
             const auto reveal = mFrame + kPersonaHeadRevealFrames;
             return HeadActor{actor, reveal, uuid, masked ? 0 : reveal + 2};
         },

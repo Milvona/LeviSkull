@@ -290,7 +290,8 @@ public:
     void refreshAudience(const Player&                 player,
                          Audience&                     audience,
                          const FrameDisplay::LoadSkin& load_skin,
-                         ActorId&                      next_actor) {
+                         ActorId&                      next_actor,
+                         protocol::SpawnBatch&         batch) {
         const TrackActivity activity{mSchedule, audience};
         const int           dimension = player.getDimensionId();
         if (audience.dimension != dimension) {
@@ -390,9 +391,10 @@ public:
                         continue;
                     }
                     const WearActor actor{randomActorUuid(), next_actor++};
-                    auto            packets = protocol::spawnWornPersona(actor.uuid, actor.id, pose->actor, *skin);
-                    entry.visual            = Visual{actor, tick, *face, entry.turn, std::move(packets[1])};
-                    send(player, packets[0]);
+                    const auto&     list = batch.list(actor.uuid, actor.id, skin);
+                    entry.visual         = Visual{
+                        actor, tick, *face, entry.turn, protocol::addWornPersona(actor.uuid, actor.id, pose->actor)};
+                    send(player, list);
                     spawned = true;
                     continue;
                 }
@@ -485,6 +487,7 @@ void FrameDisplay::refresh(std::span<Player* const> players, const LoadSkin& loa
     if (!schedule.hasReadyAudience()) {
         return;
     }
+    protocol::SpawnBatch batch;
     for (const auto* player : players) {
         if (player->getClientSubId() != SubClientId::PrimaryClient) {
             continue;
@@ -492,7 +495,7 @@ void FrameDisplay::refresh(std::span<Player* const> players, const LoadSkin& loa
         if (const auto it = mImpl->mViewers.find(player->getNetworkIdentifier()); it != mImpl->mViewers.end()) {
             auto& audience = it->second;
             if (!audience.frames.empty() && audience.ready_at && schedule.tick() >= audience.ready_at) {
-                mImpl->refreshAudience(*player, audience, load_skin, next_actor);
+                mImpl->refreshAudience(*player, audience, load_skin, next_actor, batch);
             }
         }
     }

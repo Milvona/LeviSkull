@@ -1,35 +1,18 @@
 #include "SkinCache.h"
 
 #include "appearance/SkinKey.h"
-#include "protocol/Packets.h"
 
-#include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace leviskull {
 namespace {
 
-std::shared_ptr<const SkinVisual> makeVisual(std::optional<StoredSkin> stored, std::string_view key) {
-    if (!stored) {
-        return {};
-    }
-    return std::visit(
-        [key](auto&& asset) -> std::shared_ptr<const SkinVisual> {
-            using Asset = std::remove_cvref_t<decltype(asset)>;
-            if constexpr (std::is_same_v<Asset, ClassicSkin>) {
-                auto wire = protocol::serializeClassicSkin(key, asset.rgba, protocol::kSkinEngineVersion, asset.slim);
-                return std::make_shared<const SkinVisual>(ClassicVisual{std::move(wire)});
-            } else {
-                return std::make_shared<const SkinVisual>(std::move(asset));
-            }
-        },
-        std::move(*stored));
-}
 std::size_t wireBytes(const ClassicVisual& skin) {
     return skin.wire.size();
 }
-std::size_t wireBytes(const PersonaSnapshot& skin) {
-    return skin.wire.size() + (skin.without_cape ? skin.without_cape->size() : 0);
+std::size_t wireBytes(const PersonaVisual& skin) {
+    return skin.wire.size();
 }
 std::size_t wireBytes(const HeadModel& skin) {
     return skin.rgba.size() + skin.geometry.size();
@@ -37,39 +20,67 @@ std::size_t wireBytes(const HeadModel& skin) {
 
 } // namespace
 
-std::shared_ptr<const SkinVisual> SkinCache::get(const Store& store, std::string_view key) {
+std::shared_ptr<const SkinVisual> SkinCache::get(const Store& store, std::string_view key, bool masked) {
     if (key.size() != kSkinKeySize) {
         return {};
     }
     if (auto it = mEntries.find(key); it != mEntries.end()) {
-        mRecent.splice(mRecent.begin(), mRecent, it->second.recent);
-        return it->second.visual;
+        auto& entry = it->second;
+        mRecent.splice(mRecent.begin(), mRecent, entry.recent);
+        auto& visual = entry.visuals[masked];
+        if (visual || !entry.alternate) {
+            return visual;
+        }
+        const auto& source    = std::get<PersonaVisual>(*entry.visuals[!masked]).wire;
+        auto        projected = std::make_shared<const SkinVisual>(PersonaVisual{entry.alternate->apply(source)});
+        // If only one form fits, keep the compact entry and let the caller own this wire.
+        const auto extra = entry.alternate->length;
+        if (extra <= mMaxBytes - entry.bytes) {
+            visual = projected;
+            entry.alternate.reset();
+            entry.bytes += extra;
+            mBytes += extra;
+            trim();
+        }
+        return projected;
     }
     const auto parsed = SkinKeyView::parse(key);
     if (!parsed) {
         return {};
     }
-    auto       visual = makeVisual(store.loadSkin(*parsed), key);
-    const auto size   = visual ? std::visit([](const auto& asset) { return wireBytes(asset); }, *visual) : 0;
+    std::unique_ptr<PersonaPatch> alternate;
+    auto                          stored = store.loadVisual(*parsed, masked, alternate);
+    const auto                    visual = stored ? std::make_shared<const SkinVisual>(std::move(*stored)) : nullptr;
+    const auto size = (visual ? std::visit([](const auto& asset) { return wireBytes(asset); }, *visual) : 0)
+                      + (alternate ? alternate->edges.size() : 0);
     if (!mMaxEntries || size > mMaxBytes) {
         return visual;
     }
 
     mRecent.emplace_front(key);
     try {
-        mEntries.emplace(mRecent.front(), Entry{visual, mRecent.begin(), size});
+        Entry entry{{}, std::move(alternate), mRecent.begin(), size};
+        entry.visuals[masked] = visual;
+        if (!entry.alternate) {
+            entry.visuals[!masked] = visual;
+        }
+        mEntries.emplace(mRecent.front(), std::move(entry));
     } catch (...) {
         mRecent.pop_front();
         throw;
     }
     mBytes += size;
+    trim();
+    return visual;
+}
+
+void SkinCache::trim() {
     while (mEntries.size() > mMaxEntries || mBytes > mMaxBytes) {
         const auto victim = mEntries.find(mRecent.back());
         mBytes -= victim->second.bytes;
         mEntries.erase(victim);
         mRecent.pop_back();
     }
-    return visual;
 }
 
 std::shared_ptr<const std::string> SkinCache::animated(const Store& store, std::string_view key) {
@@ -77,22 +88,22 @@ std::shared_ptr<const std::string> SkinCache::animated(const Store& store, std::
     if (key.starts_with(skinPrefix(SkinKind::Model))) {
         return {};
     }
-    auto visual = get(store, key);
+    auto visual = get(store, key, false);
     if (!visual) {
         return {};
     }
     if (const auto* classic = std::get_if<ClassicVisual>(visual.get())) {
         return {std::move(visual), &classic->wire};
     }
-    if (const auto* persona = std::get_if<PersonaSnapshot>(visual.get())) {
-        return {std::move(visual), &persona->animated()};
+    if (const auto* persona = std::get_if<PersonaVisual>(visual.get())) {
+        return {std::move(visual), &persona->wire};
     }
     return {};
 }
 
 void SkinCache::noticeSaved(std::string_view key) {
     const auto it = mEntries.find(key);
-    if (it != mEntries.end() && !it->second.visual) {
+    if (it != mEntries.end() && !it->second.visuals[0] && !it->second.visuals[1]) {
         mRecent.erase(it->second.recent);
         mEntries.erase(it);
     }
