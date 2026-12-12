@@ -58,6 +58,12 @@ struct Head {
 using HeadPlacement = std::pair<BlockPos, Head>;
 using ChunkHeads    = std::vector<HeadPlacement>;
 
+// Borrows the queued placement for a synchronous write. A null placement removes the row.
+struct HeadEdit {
+    BlockPos    pos;
+    const Head* placement;
+};
+
 [[nodiscard]] Facing    headFacing(float player_yaw, int dx, int dz);
 [[nodiscard]] Point     modelPosition(BlockPos pos, Facing facing);
 [[nodiscard]] Point     personaPosition(BlockPos pos, Facing facing);

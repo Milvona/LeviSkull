@@ -15,7 +15,6 @@ using namespace standprobe;
 constexpr std::size_t   kMaxViewers = 256, kMaxHeadsPerViewer = 16;
 constexpr std::uint64_t kJoinWarmup = 20, kPreloadTicks = 4;
 constexpr std::uint64_t kRevealAt = 20, kAttachAt = 30, kShowAt = 34;
-constexpr std::uint64_t kRetryTicks = 200;
 
 thread_local bool sending_stand_packet = false;
 
@@ -51,7 +50,60 @@ bool StandDisplay::tracksRuntime(StandClientId id, std::uint64_t runtime) const 
 }
 
 bool StandDisplay::needsClients() const noexcept {
-    return std::ranges::any_of(mViewers, [](const auto& entry) { return !entry.second.entries.empty(); });
+    return mDeadlines.needsPlayers(mTick);
+}
+
+bool StandDisplay::needsClient(StandClientId id) const {
+    const auto it = mViewers.find(id);
+    return it != mViewers.end() && it->second.refreshAt <= mTick + 1;
+}
+
+std::uint64_t StandDisplay::Entry::deadline() const noexcept {
+    if (!visual) {
+        return waitingForSample ? kNever : retry_at;
+    }
+    if (visual->spawn_packet) {
+        return visual->born + kPreloadTicks;
+    }
+    if (!visual->revealed) {
+        return visual->born + kRevealAt;
+    }
+    if (!visual->attached) {
+        return visual->born + kAttachAt;
+    }
+    return std::min(visual->hurtExpiry, visual->shown ? kNever : visual->born + kShowAt);
+}
+
+void StandDisplay::schedule(Audience& audience) noexcept {
+    if (!audience.ready_at) {
+        return;
+    }
+    auto next = kNever;
+    for (const auto& [_, entry] : audience.entries) {
+        next = std::min(next, entry.deadline());
+    }
+    next = std::max(next, audience.ready_at);
+    mDeadlines.change(mTick, std::exchange(audience.refreshAt, next), next);
+}
+
+std::uint64_t StandDisplay::Audience::nextExpiry() const noexcept {
+    const auto early = trace.nextExpiry();
+    return ready_at ? early : std::min(early, last_packet + kRetryTicks + 1);
+}
+
+void StandDisplay::expireAudiences() {
+    // Joining or receiving another packet can postpone a deadline. An early wake is harmless.
+    mNextExpiry = kNever;
+    for (auto it = mViewers.begin(); it != mViewers.end();) {
+        auto& audience = it->second;
+        if (!audience.ready_at && mTick - audience.last_packet > kRetryTicks) {
+            it = mViewers.erase(it);
+            continue;
+        }
+        audience.trace.advanceTo(mTick);
+        mNextExpiry = std::min(mNextExpiry, audience.nextExpiry());
+        ++it;
+    }
 }
 
 void StandDisplay::emit(const Send& send, const protocol::Packet& packet) {
@@ -91,16 +143,21 @@ void StandDisplay::sync(const Send& send, Visual& visual, const StandSample& sam
     // Called ahead of the corresponding vanilla movement or metadata packet, preserving the
     // relative order without a scheduler tick between carrier and rider updates.
     const auto yaw = sample.root->yaw;
-    if (std::remainder(yaw - visual.yaw, 360.0F) != 0.0F) {
+    if (yaw != visual.yaw && std::remainder(yaw - visual.yaw, 360.0F) != 0.0F) {
         emit(send, protocol::previewYaw(visual.actor.id, yaw));
         visual.yaw = yaw;
     }
     if (visual.hurt_sequence != sample.hurt_sequence) {
         visual.hurt_sequence = sample.hurt_sequence;
-        visual.hurt_seen     = mTick;
+        // A repeated AddActor snapshot resets the sequence; it is not a fresh hit.
+        visual.hurtExpiry = sample.hurt_sequence ? mTick + 3 : kNever;
     }
-    const auto hurt =
-        visual.hurt_sequence && mTick - visual.hurt_seen <= 2 ? std::clamp(sample.metadata.hurt.value_or(0), 0, 20) : 0;
+    const auto hurt = visual.hurtExpiry != kNever && mTick < visual.hurtExpiry
+                          ? std::clamp(sample.metadata.hurt.value_or(0), 0, 20)
+                          : 0;
+    if (!hurt) {
+        visual.hurtExpiry = kNever;
+    }
     const auto mark = frameMark(*sample.metadata.pose, hurt, 0.0F);
     if (visual.marker != mark) {
         emit(send, protocol::previewMark(visual.actor.id, mark));
@@ -109,10 +166,11 @@ void StandDisplay::sync(const Send& send, Visual& visual, const StandSample& sam
 }
 
 void StandDisplay::reconcileObserved(const Send& send, Entry& entry, const StandSample* sample) {
+    entry.waitingForSample = !sample || !supported(*sample);
     if (!entry.visual) {
         return;
     }
-    if (!sample || sample->unique != entry.visual->carrier || !supported(*sample)) {
+    if (entry.waitingForSample || sample->unique != entry.visual->carrier) {
         retire(send, entry, true);
         return;
     }
@@ -151,21 +209,35 @@ StandDisplay::observe(StandClientId id, int packet, std::string_view payload, co
         audience.last_packet = mTick;
         if (motion.sample) {
             if (const auto entry = audience.entries.find(motion.runtime); entry != audience.entries.end()) {
+                const auto previous = entry->second.deadline();
                 reconcileObserved(send, entry->second, motion.sample);
+                if (previous != entry->second.deadline()) {
+                    schedule(audience);
+                }
             }
         }
         return {.seen = true};
     }
     audience.last_packet = mTick;
-    const struct ResetRecords {
-        Trace& trace;
-        ~ResetRecords() { trace.discardEvents(); }
-    } reset{audience.trace};
+    struct FinishObservation {
+        StandDisplay& display;
+        Audience&     audience;
+        bool          changed = false;
+        ~FinishObservation() {
+            if (changed) {
+                display.schedule(audience);
+            }
+            display.mNextExpiry = std::min(display.mNextExpiry, audience.nextExpiry());
+            audience.trace.discardEvents();
+        }
+    } finish{*this, audience};
+    audience.trace.advanceTo(mTick);
     audience.trace.feed(packet, payload);
     std::optional<std::string> replacement;
     for (auto& record : audience.trace.events()) {
         auto entry = audience.entries.find(record.runtime);
         if (record.kind == EventKind::Reset) {
+            finish.changed = true;
             for (auto& [_, head] : audience.entries) {
                 retire(send, head, false);
             }
@@ -175,6 +247,7 @@ StandDisplay::observe(StandClientId id, int packet, std::string_view payload, co
             }
         } else if (record.kind == EventKind::Remove) {
             if (entry != audience.entries.end()) {
+                finish.changed = true;
                 retire(send, entry->second, false);
                 audience.entries.erase(entry);
             }
@@ -183,6 +256,7 @@ StandDisplay::observe(StandClientId id, int packet, std::string_view payload, co
                 && (!record.equipment || entry->second.slot.key != record.equipment->key)) {
                 // A valid new descriptor is authoritative and goes through unchanged.
                 // If the incoming update is unreadable, recover the last known vanilla slot.
+                finish.changed = true;
                 retire(send, entry->second, !record.head);
                 audience.entries.erase(entry);
                 entry = audience.entries.end();
@@ -192,6 +266,7 @@ StandDisplay::observe(StandClientId id, int packet, std::string_view payload, co
             }
             if (entry == audience.entries.end()) {
                 if (audience.entries.size() < kMaxHeadsPerViewer) {
+                    finish.changed = true;
                     audience.entries.emplace(record.runtime, Entry{std::move(*record.equipment)});
                 }
             } else {
@@ -201,8 +276,10 @@ StandDisplay::observe(StandClientId id, int packet, std::string_view payload, co
                     replacement = head.slot.hidden_head;
                 }
             }
-        } else if (entry != audience.entries.end() && entry->second.visual) {
+        } else if (entry != audience.entries.end()) {
+            const auto previous = entry->second.deadline();
             reconcileObserved(send, entry->second, audience.trace.find(record.runtime));
+            finish.changed |= previous != entry->second.deadline();
         }
     }
     return {.seen = true, .replacement = std::move(replacement)};
@@ -212,23 +289,19 @@ void StandDisplay::refreshAudience(const Send&     send,
                                    Audience&       audience,
                                    const LoadSkin& load_skin,
                                    ActorId&        next_actor) {
-    // Initial AddActor/equipment may arrive before the client has finished joining.
-    if (!audience.ready_at || mTick < audience.ready_at) {
-        return;
-    }
-
     bool spawned = false;
     for (auto& [runtime, entry] : audience.entries) {
+        if (entry.deadline() > mTick || (spawned && !entry.visual)) {
+            continue;
+        }
         try {
             const auto* sample = audience.trace.find(runtime);
             if (!sample || !supported(*sample)) {
+                entry.waitingForSample = true;
                 retire(send, entry, true);
                 continue;
             }
             if (!entry.visual) {
-                if (spawned || mTick < entry.retry_at) {
-                    continue;
-                }
                 const auto skin = load_skin(entry.slot.key);
                 if (!skin) {
                     entry.retry_at = mTick + kRetryTicks;
@@ -296,19 +369,20 @@ void StandDisplay::refresh(std::span<const StandClientId> viewers,
                            const LoadSkin&                load_skin,
                            ActorId&                       next_actor,
                            const SendTo&                  send) {
-    ++mTick;
-    for (auto& [_, audience] : mViewers) {
-        audience.trace.nextTick();
+    mDeadlines.advance(++mTick);
+    if (mTick >= mNextExpiry) {
+        expireAudiences();
+    }
+    if (!mDeadlines.ready()) {
+        return;
     }
     for (const auto id : viewers) {
-        if (const auto it = mViewers.find(id); it != mViewers.end() && !it->second.entries.empty()) {
+        if (const auto it = mViewers.find(id); it != mViewers.end() && it->second.refreshAt <= mTick) {
             refreshAudience(
                 [&](const protocol::Packet& packet) { send(id, packet); }, it->second, load_skin, next_actor);
+            schedule(it->second);
         }
     }
-    std::erase_if(mViewers, [&](const auto& entry) {
-        return !entry.second.ready_at && mTick - entry.second.last_packet > kRetryTicks;
-    });
 }
 
 void StandDisplay::join(StandClientId id) {
@@ -321,11 +395,14 @@ void StandDisplay::join(StandClientId id) {
     }
     if (it != mViewers.end()) {
         it->second.ready_at = mTick + kJoinWarmup;
+        schedule(it->second);
     }
 }
 
 void StandDisplay::forget(StandClientId id) {
-    mViewers.erase(id); // A closed connection has already discarded its client-side actors.
+    if (auto node = mViewers.extract(id); !node.empty()) {
+        mDeadlines.change(mTick, node.mapped().refreshAt, kNever);
+    }
 }
 
 void StandDisplay::clear(const SendTo& send) {
@@ -336,6 +413,8 @@ void StandDisplay::clear(const SendTo& send) {
         }
     }
     mViewers.clear();
+    mDeadlines.clear();
+    mNextExpiry = kNever;
 }
 
 } // namespace leviskull

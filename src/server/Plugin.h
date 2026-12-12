@@ -163,8 +163,9 @@ private:
     void joinDisplays(const Player& player);
     void forgetDisplays(const Player& player);
     std::optional<std::string>
-         onScenePacket(const NetworkIdentifier& address, const Player* player, int id, std::string_view body);
-    void indexStandPlayers(std::span<Player* const> players);
+    onScenePacket(const NetworkIdentifier& address, const Player* player, int id, std::string_view body);
+    enum class StandAudience { Due, All };
+    void indexStandPlayers(std::span<Player* const> players, StandAudience audience);
     void sendToStandPlayer(StandClientId id, const protocol::Packet& packet) const;
     void refreshDisplays(TickPlayers& audience);
     void clearDisplays();

@@ -5,6 +5,7 @@
 #include "display/FrameAudienceSchedule.h"
 #include "display/FrameLifecycle.h"
 #include "display/FramePose.h"
+#include "display/FrameSelection.h"
 #include "protocol/FrameWire.h"
 #include "protocol/Packets.h"
 
@@ -21,15 +22,10 @@
 namespace leviskull {
 namespace {
 
-constexpr auto          kBlockActor = static_cast<protocol::PacketId>(protocol::kFrameBlockActorPacketId);
-constexpr std::size_t   kMaxViewers = 256, kMaxFrames = 128, kMaxVisible = 16;
+constexpr auto          kBlockActor      = static_cast<protocol::PacketId>(protocol::kFrameBlockActorPacketId);
+constexpr std::size_t   kMaxViewers      = 256;
 constexpr std::size_t   kMaxOverlayBytes = 4096;
-constexpr float         kRadius          = 32.0F;
 constexpr std::uint64_t kRetryTicks      = 200;
-
-constexpr Point blockCenter(BlockPos pos) {
-    return {static_cast<float>(pos.x) + 0.5F, static_cast<float>(pos.y) + 0.5F, static_cast<float>(pos.z) + 0.5F};
-}
 
 } // namespace
 
@@ -65,6 +61,8 @@ public:
         std::uint64_t             ready_at       = 0;
         std::uint64_t             created        = 0;
         std::uint64_t             indexedReadyAt = 0;
+        frame::Selection          selection{};
+        bool                      retiredOnDeath = false;
     };
 
     // Synchronize on every exit, including a failed allocation after a frame was removed.
@@ -121,6 +119,7 @@ public:
             retire(player, pos, entry, restore && dim == audience.dimension);
         }
         audience.frames.clear();
+        audience.selection = {};
         audience.dimension = dim;
         if (audience.ready_at) {
             audience.ready_at = mSchedule.readyAfterWarmup();
@@ -155,10 +154,12 @@ public:
         }
 
         const TrackActivity activity{mSchedule, audience->second};
-        auto&               frames   = audience->second.frames;
-        auto                existing = frames.find(update.position);
+        auto&               frames    = audience->second.frames;
+        auto&               selection = audience->second.selection;
+        auto                existing  = frames.find(update.position);
         if (existing != frames.end()
             && (!custom || existing->second.key != *update.skin_key || existing->second.glow != update.glow)) {
+            selection.invalidate();
             retire(player, existing->first, existing->second, false); // Vanilla owns the new item.
             frames.erase(existing);
             existing = frames.end();
@@ -167,9 +168,9 @@ public:
             return {};
         }
         if (existing == frames.end()) {
-            if (frames.size() >= kMaxFrames) {
+            if (frames.size() >= frame::Selection::kMaxFrames) {
                 const auto here     = native::feet(player);
-                const auto distance = [&](BlockPos pos) { return distanceSquared(here, blockCenter(pos)); };
+                const auto distance = [&](BlockPos pos) { return frame::Selection::distance(here, pos); };
                 const auto far =
                     std::ranges::max_element(frames, {}, [&](const auto& pair) { return distance(pair.first); });
                 if (distance(far->first) <= distance(update.position)) {
@@ -178,6 +179,7 @@ public:
                 retire(player, far->first, far->second, true);
                 frames.erase(far);
             }
+            selection.invalidate();
             frames.emplace(update.position,
                            Entry{*update.skin_key,
                                  std::string(original),
@@ -202,10 +204,14 @@ public:
         auto&       visual = *entry.visual;
         const auto& region = player.getDimension().getBlockSourceFromMainChunkSource();
         if (mBlocks.frame(region, world, update.position, entry.glow, entry.key).face != visual.face) {
+            selection.wake();
             retire(player, update.position, entry, false);
             return {}; // A replacement frame needs its own fixed pivot before any swap.
         }
         entry.remask = true;
+        if (!standalone || visual.turn != entry.turn) {
+            selection.wake();
+        }
         // Rotate from a single metadata mark: the client clip changes angles and the neck
         // compensation together. No actor movement, interpolation or second skin load.
         if (visual.turn != entry.turn) {
@@ -269,6 +275,7 @@ public:
                     continue;
                 }
                 // A full replacement or an all-air subchunk overwrites the client's frame state.
+                audience->second.selection.invalidate();
                 mBlocks.invalidate(dim, pos);
                 retire(player, pos, it->second, false);
                 it = frames.erase(it);
@@ -291,62 +298,65 @@ public:
             return;
         }
         if (!player.isAlive()) {
-            for (auto& [pos, entry] : audience.frames) {
-                retire(player, pos, entry, true);
+            if (!audience.retiredOnDeath) {
+                audience.selection.invalidate();
+                for (auto& [pos, entry] : audience.frames) {
+                    retire(player, pos, entry, true);
+                }
+                audience.retiredOnDeath = true;
             }
             return;
         }
-        const auto& region = player.getDimension().getBlockSourceFromMainChunkSource();
-        const auto  here   = native::feet(player);
-        const auto  tick   = mSchedule.tick();
-        struct Candidate {
-            BlockPos pos;
-            Entry*   entry;
-            float    distance;
+        audience.retiredOnDeath = false;
+        auto&      selection    = audience.selection;
+        const auto here         = native::feet(player);
+        const auto tick         = mSchedule.tick();
+        const bool rank         = selection.needsRanking(here, tick);
+        if (!rank && !selection.needsPrune(tick) && !selection.needsVisit(tick)) {
+            return;
+        }
+        const auto& region     = player.getDimension().getBlockSourceFromMainChunkSource();
+        const auto  chunkReady = [&](BlockPos pos) {
+            if (native::chunkReady(region, pos)) {
+                return true;
+            }
+            mBlocks.invalidate(dimension, pos);
+            return false;
         };
-        std::array<Candidate, kMaxFrames> nearby{};
-        std::size_t                       count = 0;
-        for (auto it = audience.frames.begin(); it != audience.frames.end();) {
-            auto& [pos, entry]  = *it;
-            const auto d        = distanceSquared(here, blockCenter(pos));
-            const bool in_range = d <= kRadius * kRadius && tick >= entry.retry_at;
-            // Only selected candidates read the native chunk during face validation.
-            if (!in_range && tick % 20 == 0 && tick - entry.observed_at > 40 && !native::chunkReady(region, pos)) {
-                mBlocks.invalidate(dimension, pos);
-                retire(player, pos, entry, false);
-                it = audience.frames.erase(it);
-                continue;
-            }
-            if (in_range) {
-                nearby[count++] = {pos, &entry, d};
-            } else {
-                retire(player, pos, entry, true);
-            }
-            ++it;
+        std::array<Entry*, frame::Selection::kMaxVisible> ranked;
+        if (rank) {
+            ranked = selection.rebuild(
+                here,
+                tick,
+                audience.frames,
+                [&](BlockPos pos, Entry& entry, bool restore) { retire(player, pos, entry, restore); },
+                chunkReady);
+        } else if (selection.needsPrune(tick)) {
+            selection.prune(tick, audience.frames, chunkReady);
         }
-
-        const std::span candidates(nearby.data(), count);
-        const auto      visible = std::min(count, kMaxVisible);
-        const auto      rank = [](const Candidate& candidate) { return std::pair{candidate.distance, candidate.pos}; };
-        if (count == visible) {
-            std::ranges::sort(candidates, {}, rank);
-        } else {
-            std::ranges::partial_sort(candidates, candidates.begin() + visible, {}, rank);
-        }
-        for (const auto& candidate : candidates.subspan(visible)) {
-            retire(player, candidate.pos, *candidate.entry, true);
+        if (!selection.needsVisit(tick)) {
+            return;
         }
 
         bool spawned = false;
-        for (const auto& [pos, selected, _] : candidates.first(visible)) {
-            auto&      entry   = *selected;
-            const bool recheck = !entry.visual || !entry.visual->shown || entry.remask || tick % 5 == 0;
+        bool settled = true;
+        selection.wake(); // An interrupted pass must not put pending visuals to sleep.
+        const auto positions = selection.positions();
+        for (std::size_t i = 0; i < positions.size(); ++i) {
+            const auto pos   = positions[i];
+            auto&      entry = rank ? *ranked[i] : audience.frames.at(pos);
+            if (!entry.visual || !entry.visual->shown || entry.remask) {
+                settled = false;
+            } else if (!frame::Selection::verificationDue(tick)) {
+                continue;
+            }
             const auto inspect = [&] { return mBlocks.frame(region, dimension, pos, entry.glow, entry.key); };
-            const auto state   = recheck ? inspect() : FrameInspection{true, true, entry.visual->face};
+            const auto state   = inspect();
             if (!state.loaded) {
+                selection.invalidate();
                 retire(player, pos, entry, false);
                 // The packet may arrive before the native chunk is marked loaded.
-                if (tick - entry.observed_at > 40) {
+                if (frame::Selection::expired(tick, entry.observed_at)) {
                     audience.frames.erase(pos);
                 } else {
                     entry.retry_at = tick + 4;
@@ -355,11 +365,13 @@ public:
             }
             const auto face = state.face;
             if (!face) {
+                selection.invalidate();
                 retire(player, pos, entry, false);
                 audience.frames.erase(pos);
                 continue;
             }
             if (entry.visual && entry.visual->face != *face) {
+                settled = false;
                 retire(player, pos, entry, true);
             }
             try {
@@ -373,6 +385,7 @@ public:
                     }
                     const auto skin = load_skin(entry.key);
                     if (!skin) {
+                        selection.invalidate();
                         entry.retry_at = tick + kRetryTicks; // Leave unmatched items vanilla.
                         continue;
                     }
@@ -391,6 +404,8 @@ public:
                         retire(player, pos, entry, false);
                         return false;
                     }
+                    // A failing send may already have hidden the item; retirement must try to restore it.
+                    visual.shown = true;
                     send(player, {kBlockActor, entry.masked});
                     return true;
                 };
@@ -412,7 +427,6 @@ public:
                         continue;
                     }
                     visual.turn  = entry.turn;
-                    visual.shown = true;
                     entry.remask = false;
                 } else if (visual.shown && entry.remask) {
                     // Only authoritative chunk replacements, never periodic re-masking.
@@ -427,9 +441,13 @@ public:
                 }
             } catch (...) {
                 // Leave/restore the vanilla item, and don't resend a failing sequence every tick.
+                selection.invalidate();
                 retire(player, pos, entry, true);
                 entry.retry_at = tick + kRetryTicks;
             }
+        }
+        if (settled) {
+            selection.settle();
         }
     }
 

@@ -2,15 +2,20 @@
 #include "display/FrameAudienceSchedule.h"
 #include "display/FrameLifecycle.h"
 #include "display/FramePose.h"
+#include "display/FrameSelection.h"
 #include "protocol/FrameWire.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <charconv>
+#include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -527,6 +532,106 @@ void testAudienceSchedule() {
 }
 
 } // namespace
+
+void testFrameSelection() {
+    using namespace leviskull;
+    struct Entry {
+        std::uint64_t observed_at = 0;
+        std::uint64_t retry_at    = 0;
+    };
+    std::map<BlockPos, Entry> frames;
+    frame::Selection          selection;
+    constexpr Point           feet{0, 64.5F, 0};
+    for (int x = -8; x < 8; ++x) {
+        for (int z = -4; z < 4; ++z) {
+            frames.try_emplace({x, 64, z});
+        }
+    }
+    std::vector<std::pair<float, BlockPos>> expected;
+    for (const auto& [pos, entry] : frames) {
+        const float x = pos.x + 0.5F, z = pos.z + 0.5F;
+        expected.emplace_back(x * x + z * z, pos);
+    }
+    std::ranges::sort(expected);
+    const auto first   = expected.front().second;
+    const auto matches = [&](std::size_t start) {
+        return std::ranges::equal(selection.positions(),
+                                  std::span(expected).subspan(start, frame::Selection::kMaxVisible),
+                                  {},
+                                  std::identity{},
+                                  [](const auto& row) { return row.second; });
+    };
+    unsigned   retired = 0, probes = 0;
+    const auto retire = [&](BlockPos, Entry&, bool restore) {
+        require(restore, "only loaded frames are retired in this layout");
+        ++retired;
+    };
+    const auto ready = [&](BlockPos) {
+        ++probes;
+        return true;
+    };
+    require(selection.needsRanking(feet, 0), "first frame selection always ranks");
+    const auto ranked = selection.rebuild(feet, 0, frames, retire, ready);
+    require(matches(0) && retired == 112 && probes == 0, "nearest 16 frames use position order to break ties");
+    for (std::size_t i = 0; i < selection.positions().size(); ++i) {
+        require(ranked[i] == &frames.at(selection.positions()[i]), "the current pass borrows the matching map node");
+    }
+    require(selection.needsVisit(1) && selection.needsVisit(2), "unshown frames remain active for preload and reveal");
+    selection.settle();
+    for (std::uint64_t tick = 1; tick <= 200; ++tick) {
+        require(!selection.needsRanking(feet, tick) && !selection.needsPrune(tick)
+                    && selection.needsVisit(tick) == (tick % 5 == 0),
+                "settled frames keep the original five-tick native check without scanning the other 112 entries");
+    }
+    selection.wake();
+    require(selection.needsVisit(201) && !selection.needsRanking(feet, 201),
+            "a packet requesting a remask wakes the selection without changing its ranking");
+    require(selection.needsRanking({0.001F, 64.5F, 0}, 201) && selection.needsRanking({0, 64.501F, 0}, 201)
+                && selection.needsRanking({0, 64.5F, -0.001F}, 201),
+            "movement on any axis invalidates the distance order without quantization");
+
+    frames.at(first).retry_at = 205;
+    selection.invalidate();
+    require(selection.needsRanking(feet, 201), "a failed candidate forces a fresh selection");
+    selection.rebuild(feet, 201, frames, retire, ready);
+    selection.settle();
+    require(matches(1) && !selection.needsRanking(feet, 204) && selection.needsRanking(feet, 205),
+            "cooldown lets the next frame fill the slot until the exact retry tick");
+    selection.rebuild(feet, 205, frames, retire, ready);
+    require(matches(0) && selection.needsVisit(206), "the nearest frame is reactivated after its cooldown");
+    frames.erase(first);
+    selection.invalidate();
+    selection.rebuild(feet, 206, frames, retire, ready);
+    require(matches(1), "a chunk replacement leaves no borrowed entry or stale render slot");
+
+    frames.clear();
+    constexpr Point    center{0.5F, 64.5F, 0.5F};
+    constexpr BlockPos edge{32, 64, 0}, far{33, 64, 0}, closer{1, 64, 0};
+    frames.emplace(edge, Entry{});
+    frames.emplace(far, Entry{220, 0});
+    frames.emplace(closer, Entry{220, 420});
+    selection.invalidate();
+    selection.rebuild(center, 220, frames, retire, ready);
+    selection.settle();
+    require(selection.positions().size() == 1 && selection.positions().front() == edge && probes == 0,
+            "the radius is inclusive, with both far and cooling frames dormant");
+    const auto unloaded = [&](BlockPos pos) {
+        ++probes;
+        return pos != far;
+    };
+    require(!selection.needsPrune(259) && selection.needsPrune(260), "dormant maintenance uses the 20 tick cadence");
+    selection.prune(260, frames, unloaded);
+    require(probes == 0 && frames.size() == 3, "age 40 remains inside the native chunk loading grace period");
+    selection.prune(280, frames, unloaded);
+    require(probes == 2 && !frames.contains(far) && frames.contains(closer) && !selection.needsRanking(center, 280)
+                && selection.positions().front() == edge,
+            "prune expired unloaded frames without reranking or discarding loaded frames");
+    require(!selection.needsRanking(center, 419) && selection.needsRanking(center, 420),
+            "a long skin retry survives intervening dormant cleanup passes");
+    selection.rebuild(center, 420, frames, retire, ready);
+    require(selection.positions().size() == 2 && selection.positions().front() == closer && !selection.needsPrune(440),
+            "a recovered nearer frame returns to the front and no dormant work remains");
+}
 
 void testFrameDisplays() {
     using namespace leviskull;

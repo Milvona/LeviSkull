@@ -36,6 +36,27 @@ void execute(sqlite3* db, const char* sql, std::string_view operation) {
     check(db, sqlite3_exec(db, sql, nullptr, nullptr, nullptr), operation);
 }
 
+class WriteTransaction {
+public:
+    explicit WriteTransaction(sqlite3* db) : mDb(db) { execute(mDb, "BEGIN IMMEDIATE", "begin write"); }
+    WriteTransaction(const WriteTransaction&)            = delete;
+    WriteTransaction& operator=(const WriteTransaction&) = delete;
+
+    ~WriteTransaction() {
+        if (mDb) {
+            sqlite3_exec(mDb, "ROLLBACK", nullptr, nullptr, nullptr);
+        }
+    }
+
+    void commit() {
+        execute(mDb, "COMMIT", "commit write");
+        mDb = nullptr;
+    }
+
+private:
+    sqlite3* mDb;
+};
+
 class Statement {
 public:
     Statement(sqlite3* db, const char* sql) : mDb(db) {
@@ -139,23 +160,18 @@ void initSchema(sqlite3* db) {
         throw std::runtime_error(unsupported);
     }
 
-    execute(db, "BEGIN IMMEDIATE", "begin schema initialization");
-    try {
-        const auto locked = identity(db);
-        if (locked != expected) {
-            if (locked != unclaimed || !empty(db)) {
-                throw std::runtime_error(unsupported);
-            }
-            execute(db, kSchema, "create LeviSkull schema");
-            const auto flags =
-                std::format("PRAGMA application_id={}; PRAGMA user_version={};", kStoreApplicationId, kStoreRevision);
-            execute(db, flags.c_str(), "mark LeviSkull format");
+    WriteTransaction transaction(db);
+    const auto       locked = identity(db);
+    if (locked != expected) {
+        if (locked != unclaimed || !empty(db)) {
+            throw std::runtime_error(unsupported);
         }
-        execute(db, "COMMIT", "commit schema");
-    } catch (...) {
-        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
-        throw;
+        execute(db, kSchema, "create LeviSkull schema");
+        const auto flags =
+            std::format("PRAGMA application_id={}; PRAGMA user_version={};", kStoreApplicationId, kStoreRevision);
+        execute(db, flags.c_str(), "mark LeviSkull format");
     }
+    transaction.commit();
 }
 
 void bindPosition(const Statement& stmt, std::string_view dimension, BlockPos pos) {
@@ -328,6 +344,24 @@ void Store::eraseHead(std::string_view dimension, BlockPos pos) {
     const auto stmt = mQueries->erase_head.use();
     bindPosition(*stmt, dimension, pos);
     stmt->execute();
+}
+
+void Store::writeHeads(std::string_view dimension, std::span<const HeadEdit> edits) {
+    // A single statement already has an implicit SQLite transaction.
+    std::optional<WriteTransaction> transaction;
+    if (edits.size() > 1) {
+        transaction.emplace(mDb.get());
+    }
+    for (const auto& edit : edits) {
+        if (edit.placement) {
+            setHead(dimension, edit.pos, *edit.placement);
+        } else {
+            eraseHead(dimension, edit.pos);
+        }
+    }
+    if (transaction) {
+        transaction->commit();
+    }
 }
 
 std::vector<std::pair<std::string, ChunkPos>> Store::occupiedChunks() const {

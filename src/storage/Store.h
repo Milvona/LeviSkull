@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -40,6 +41,7 @@ public:
     [[nodiscard]] std::optional<StoredSkin>  loadSkin(std::string_view key) const;
     void                                     setHead(std::string_view dimension, BlockPos pos, const Head& head);
     void                                     eraseHead(std::string_view dimension, BlockPos pos);
+    void                                     writeHeads(std::string_view dimension, std::span<const HeadEdit> edits);
 
     [[nodiscard]] std::vector<std::pair<std::string, ChunkPos>> occupiedChunks() const;
     [[nodiscard]] bool       hasHeads(std::string_view dimension, ChunkPos chunk) const;

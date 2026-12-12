@@ -113,13 +113,16 @@ LeviSkull::onScenePacket(const NetworkIdentifier& address, const Player* player,
     return stand;
 }
 
-void LeviSkull::indexStandPlayers(std::span<Player* const> players) {
+void LeviSkull::indexStandPlayers(std::span<Player* const> players, StandAudience audience) {
     for (const auto* player : players) {
         if (!primary(*player)) {
             continue;
         }
         if (const auto it = mStandConnections.find(player->getNetworkIdentifier()); it != mStandConnections.end()) {
             const auto id = it->second.token;
+            if (audience == StandAudience::Due && !mStands.needsClient(id)) {
+                continue;
+            }
             if (mStandPlayers.try_emplace(id, player).second) {
                 mStandClientIds.push_back(id);
             }
@@ -143,7 +146,7 @@ void LeviSkull::refreshDisplays(TickPlayers& audience) {
     const auto load      = [this](std::string_view key) { return mSkins.animated(*mStore, key); };
     try {
         if (hasStands) {
-            indexStandPlayers(players);
+            indexStandPlayers(players, StandAudience::Due);
         }
         mStands.refresh(mStandClientIds, load, mNextActor, [this](StandClientId id, const protocol::Packet& packet) {
             sendToStandPlayer(id, packet);
@@ -163,7 +166,8 @@ void LeviSkull::refreshDisplays(TickPlayers& audience) {
 void LeviSkull::clearDisplays() {
     const auto players = onlinePlayers();
     try {
-        indexStandPlayers(players);
+        // Sleeping stands still own client-side actors and may be hiding vanilla equipment.
+        indexStandPlayers(players, StandAudience::All);
         mStands.clear([this](StandClientId id, const protocol::Packet& packet) { sendToStandPlayer(id, packet); });
     } catch (const std::exception& error) {
         logger().warn("LeviSkull armor-stand display cleanup: {}", error.what());
@@ -216,19 +220,25 @@ void LeviSkull::onBlockChanged(ll::event::BlockChangedEvent& event) {
 }
 
 void LeviSkull::commitPending() {
-    const auto world = ll::service::getLevel();
-    if (mPending.empty() || !world) {
+    if (mPending.empty()) {
         return;
     }
+    const auto world = ll::service::getLevel();
+    if (!world) {
+        return;
+    }
+    bool complete = true;
     world->forEachDimension([&](Dimension& dimension) {
         const int   dim    = dimension.getDimensionId();
         const auto& name   = dimensionKey(dimension);
         const auto& region = dimension.getBlockSourceFromMainChunkSource();
-        mPending.commitDimension(
+        complete           = mPending.commitDimension(
             dim, name, [&](BlockPos pos) { return mSceneBlocks.kind(region, dim, pos); }, *mStore, mChunks);
-        return true;
+        return complete && !mPending.empty();
     });
-    mPending.clear();
+    if (complete) {
+        mPending.clear();
+    }
 }
 
 static void removeHeadActor(const Player& viewer, const HeadActor& actor) {

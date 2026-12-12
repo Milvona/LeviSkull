@@ -1,3 +1,4 @@
+#include "StandFixture.h"
 #include "appearance/Appearance.h"
 #include "appearance/SkinKey.h"
 #include "display/StandAnimation.h"
@@ -6,16 +7,18 @@
 #include "display/Wear.h"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <numbers>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <vector>
 
 namespace {
 using namespace leviskull::standprobe;
@@ -26,159 +29,10 @@ void check(bool good, const char* description) {
     }
 }
 
-struct Wire {
-    std::string bytes;
-
-    void byte(unsigned v) { bytes.push_back(std::bit_cast<char>(static_cast<std::uint8_t>(v))); }
-    void little(std::uint32_t v, unsigned width) {
-        for (unsigned i = 0; i < width; ++i, v >>= 8) {
-            byte(v & 0xff);
-        }
-    }
-    void uvar(std::uint64_t v) {
-        while (v > 0x7f) {
-            byte(static_cast<unsigned>(v & 0x7f) | 0x80);
-            v >>= 7;
-        }
-        byte(static_cast<unsigned>(v));
-    }
-    void svar(std::int64_t v) { uvar((static_cast<std::uint64_t>(v) << 1) ^ (v < 0 ? ~std::uint64_t{0} : 0)); }
-    void data(std::string_view v) {
-        uvar(v.size());
-        bytes.append(v);
-    }
-    void text16(std::string_view v) {
-        little(static_cast<std::uint32_t>(v.size()), 2);
-        bytes.append(v);
-    }
-    void real(float v) { little(std::bit_cast<std::uint32_t>(v), 4); }
-    void meta(unsigned key, unsigned variant) {
-        uvar(key);
-        uvar(variant);
-        byte(variant);
-    }
-};
-
-void sections(Wire& w, std::optional<int> pose, float scale = 1.25F) {
-    w.uvar(pose ? 4 : 3);
-    w.meta(4, 4);
-    w.data("Stand fixture");
-    w.meta(38, 3);
-    w.real(scale);
-    w.meta(200, 5);
-    w.byte(10); // Metadata CompoundTag is network little-endian NBT.
-    w.data("");
-    w.byte(9);
-    w.data("offsets");
-    w.byte(3);
-    w.svar(2);
-    w.svar(-8);
-    w.svar(27);
-    w.byte(0);
-    if (pose) {
-        w.meta(79, 2);
-        w.svar(*pose);
-    }
-    w.uvar(1); // Integer properties
-    w.uvar(2);
-    w.svar(-3);
-    w.uvar(1); // Float properties
-    w.uvar(4);
-    w.real(0.5F);
-}
-
-std::string spawn(std::uint64_t      runtime,
-                  std::int64_t       unique,
-                  std::optional<int> pose,
-                  std::string_view   actor_type = "minecraft:armor_stand",
-                  float              scale      = 1.25F) {
-    Wire w;
-    w.svar(unique);
-    w.uvar(runtime);
-    w.data(actor_type);
-    for (float v : {2.F, 63.F, -2.5F, 0.F, 0.F, 0.F, 0.F, 90.F, 91.F, 89.F}) {
-        w.real(v);
-    }
-    w.uvar(1);
-    w.data("minecraft:health");
-    w.real(0);
-    w.real(6);
-    w.real(6);
-    sections(w, pose, scale);
-    w.uvar(1); // A regular actor link and the 2225 optional passenger block tail.
-    w.svar(-12);
-    w.svar(44);
-    w.byte(2);
-    w.byte(1);
-    w.byte(0);
-    w.real(0);
-    w.byte(1);
-    w.svar(-1);
-    w.svar(64);
-    w.svar(2);
-    for (float v : {0.F, 0.25F, 0.F, 90.F, 180.F}) {
-        w.real(v);
-    }
-    w.byte(1);
-    return w.bytes;
-}
-
-std::string update(std::uint64_t runtime, std::optional<int> pose) {
-    Wire w;
-    w.uvar(runtime);
-    sections(w, pose);
-    w.uvar(555); // Server tick varuint64
-    return w.bytes;
-}
-
-std::string armor(std::uint64_t    runtime,
-                  SkinTag          tag,
-                  bool             air       = false,
-                  bool             duplicate = false,
-                  std::string_view visual    = {},
-                  std::int16_t     item      = 410,
-                  std::string_view tag_name  = leviskull::kSkinTag) {
-    Wire w, extra;
-    w.uvar(runtime);
-    if (!air) {
-        extra.little(0xffff, 2);
-        extra.byte(tag == SkinTag::Unreadable ? 9 : 1);
-        extra.byte(10);
-        extra.text16("");
-        extra.byte(10);
-        extra.text16("display");
-        extra.byte(8);
-        extra.text16(tag_name);
-        extra.text16("this nested tag is not the root tag");
-        extra.byte(0);
-        for (int i = 0; i < (duplicate ? 2 : 1); ++i) {
-            if (tag == SkinTag::String) {
-                extra.byte(8);
-                extra.text16(tag_name);
-                extra.text16(visual.empty() ? std::string(64, 'a') : std::string(visual));
-            } else if (tag == SkinTag::WrongType) {
-                extra.byte(3);
-                extra.text16(tag_name);
-                extra.little(17, 4);
-            }
-        }
-        extra.byte(0);
-        extra.little(1, 4);
-        extra.text16("minecraft:stone");
-        extra.little(0, 4);
-    }
-    w.little(air ? 0 : static_cast<std::uint16_t>(item), 2);
-    w.little(air ? 0 : 1, 2);
-    w.uvar(0);
-    w.byte(!air);
-    if (!air) {
-        w.svar(301); // Optional stack network identity, not the item ID.
-    }
-    w.uvar(0);
-    w.data(extra.bytes);
-    w.bytes.append(4 * 8, '\0');
-    return w.bytes;
-}
+using leviskull::tests::stand::armor;
+using leviskull::tests::stand::spawn;
+using leviskull::tests::stand::update;
+using leviskull::tests::stand::Wire;
 
 void testWire() {
     Trace trace;
@@ -344,7 +198,7 @@ void testDisplay() {
     check(!display.observe(first, MobArmorEquipment, original, send_first).replacement
               && !display.observe(first, AddActor, carrier, send_first).replacement
               && !display.observe(second, AddActor, carrier, send_second).replacement && sent.empty()
-              && display.needsClients() && display.tracksRuntime(first, runtime),
+              && !display.needsClients() && display.tracksRuntime(first, runtime),
           "recognize early helmet only on its own confirmed stand observer, keep vanilla");
     int                          reads = 0;
     const StandDisplay::LoadSkin load  = [&](std::string_view id) {
@@ -357,7 +211,7 @@ void testDisplay() {
     for (int tick = 0; tick < 19; ++tick) {
         display.refresh(viewers, load, actor, send_to);
     }
-    check(sent.empty() && reads == 0, "wait for initialized primary client");
+    check(sent.empty() && reads == 0 && display.needsClients(), "request players only at the warmup deadline");
     display.refresh(viewers, load, actor, send_to);
     check(sent.size() == 1 && sent[0].first == first && sent[0].second.id == Id::PlayerList && reads == 1,
           "send only the recipient's player list preload at the join deadline");
@@ -435,8 +289,8 @@ void testDisplay() {
     check(!missing.observe(first, AddActor, carrier, send_first).replacement
               && !missing.observe(first, MobArmorEquipment, bare, send_first).replacement && !missing.needsClients(),
           "old bare hashes never enter the display queue");
-    check(!missing.observe(first, MobArmorEquipment, original, send_first).replacement && missing.needsClients(),
-          "a current key requires a corresponding full snapshot");
+    check(!missing.observe(first, MobArmorEquipment, original, send_first).replacement && !missing.needsClients(),
+          "a valid key cannot bypass the join warmup");
     int                          misses           = 0;
     const StandDisplay::LoadSkin no_complete_skin = [&](std::string_view) {
         ++misses;
@@ -448,6 +302,195 @@ void testDisplay() {
     }
     check(misses == 1 && sent.empty() && !missing.observe(first, MobArmorEquipment, original, send_first).replacement,
           "missing full snapshots never mask vanilla and do not read the DB each tick");
+    for (int tick = 70; tick < 219; ++tick) {
+        check(!missing.needsClients(), "a missing snapshot sleeps through duplicate equipment packets");
+        missing.refresh({}, no_complete_skin, actor, send_to);
+    }
+    check(missing.needsClients(), "retry a missing skin exactly 200 ticks after the first lookup");
+    missing.refresh(viewers, load, actor, send_to);
+    check(sent.size() == 1 && sent.front().second.id == Id::PlayerList, "retry can recover a newly available skin");
+}
+
+void testActiveStand() {
+    using namespace leviskull;
+    using Id = protocol::PacketId;
+    StandDisplay            display;
+    constexpr StandClientId viewer = 1;
+    constexpr StandClientId viewers[]{viewer};
+    constexpr ActorId       firstActor = ActorId{1} << 61;
+    ActorId                 actor      = firstActor;
+    const auto              key        = "lsk1:p:" + std::string(64, 'b');
+    const auto helmet = [&](std::uint64_t runtime) { return armor(runtime, SkinTag::String, false, false, key, -967); };
+    std::vector<protocol::Packet> sent;
+    const auto                    send    = [&](const protocol::Packet& packet) { sent.push_back(packet); };
+    const auto                    receive = [&](int type, std::string_view payload) {
+        return display.observe(viewer, type, payload, send);
+    };
+    const auto skin  = std::make_shared<const std::string>("stand fixture");
+    int        loads = 0;
+    const auto step  = [&](bool due, bool online = true) {
+        check(display.needsClients() == due && display.needsClient(viewer) == due && !display.needsClient(2),
+              "only a due stand should ask the adapter to collect players");
+        display.refresh(
+            due && online ? std::span<const StandClientId>(viewers) : std::span<const StandClientId>{},
+            [&](std::string_view) {
+                ++loads;
+                return skin;
+            },
+            actor,
+            [&](StandClientId id, const protocol::Packet& packet) {
+                check(id == viewer, "stand work stays recipient-local");
+                send(packet);
+            });
+    };
+    display.join(viewer);
+    display.join(2);
+    for (const auto runtime : {220, 221}) {
+        check(receive(AddActor, spawn(runtime, -runtime, 0, "minecraft:armor_stand", 1.0F)).seen
+                  && receive(MobArmorEquipment, helmet(runtime)).seen,
+              "prepare two tracked stands");
+    }
+    for (int tick = 1; tick <= 55; ++tick) {
+        const bool due = tick == 20 || tick == 21 || tick == 24 || tick == 25 || tick == 40 || tick == 41 || tick == 50
+                         || tick == 51 || tick == 54 || tick == 55;
+        step(due);
+        check(loads == (tick < 20 ? 0 : tick == 20 ? 1 : 2), "only one new rider per viewer per tick");
+    }
+    check(std::ranges::count(sent, Id::MobArmorEquipment, &protocol::Packet::id) == 2, "both stand heads were shown");
+    sent.clear();
+    for (int tick = 0; tick < 500; ++tick) {
+        step(false);
+    }
+    check(sent.empty() && loads == 2 && receive(MobArmorEquipment, helmet(220)).replacement,
+          "shown heads stay masked without periodic skin loads, animation restarts or player scans");
+
+    const auto metadata = [&](int pose, int hurt) {
+        Wire w;
+        w.uvar(220);
+        w.uvar(2);
+        w.meta(79, 2);
+        w.svar(pose);
+        w.meta(11, 2);
+        w.svar(hurt);
+        w.uvar(0);
+        w.uvar(0);
+        w.uvar(1);
+        check(receive(SetActorData, w.bytes).seen, "receive stand metadata");
+    };
+    const auto expectMark = [&](int pose, int hurt) {
+        check(sent.size() == 1 && sent.front().id == Id::SetActorData
+                  && sent.front().payload == protocol::previewMark(firstActor, frameMark(pose, hurt, 0)).payload,
+              "immediate pose/hurt update or interrupted countdown reset");
+        sent.clear();
+    };
+    metadata(2, 8);
+    expectMark(2, 8);
+    step(false);
+    step(false);
+    metadata(3, 6);
+    expectMark(3, 6);
+    step(false);
+    step(false);
+    step(true, false);
+    check(sent.empty(), "a missing recipient never receives a stale packet");
+    step(true);
+    expectMark(3, 0);
+    step(false);
+    metadata(3, 5);
+    expectMark(3, 5);
+    metadata(3, 0);
+    expectMark(3, 0);
+    metadata(3, 7);
+    expectMark(3, 7);
+    check(receive(AddActor, spawn(220, -220, 3, "minecraft:armor_stand", 1.0F, 8)).seen,
+          "an actor snapshot is not a new hurt event");
+    expectMark(3, 0);
+    for (int tick = 0; tick < 4; ++tick) {
+        step(false);
+    }
+    check(receive(SetActorData, update(220, 1)).seen && !sent.empty() && sent.back().id == Id::MobArmorEquipment,
+          "unsupported scale restores the real head immediately");
+    sent.clear();
+    step(false);
+    check(receive(AddActor, spawn(220, -220, 3, "minecraft:armor_stand", 1.0F)).seen,
+          "a supported carrier update can reactivate the dormant head");
+    step(true);
+    check(loads == 3 && sent.size() == 1 && sent.front().id == Id::PlayerList, "resume only the changed stand");
+    const auto pitch = [&](unsigned angle) {
+        Wire wire;
+        wire.uvar(221);
+        wire.bytes.append(3, '\0'); // No position updates.
+        wire.byte(1);
+        wire.byte(angle);
+        wire.bytes.append(7, '\0'); // No yaw, movement flags or interpolation.
+        check(receive(MoveActorDelta, wire.bytes).seen, "recognize a tracked pitch update");
+    };
+    pitch(64);
+    check(sent.back().id == Id::MobArmorEquipment && sent.back().payload == helmet(221),
+          "unsupported pitch retires a sleeping visual and restores vanilla");
+    step(false);
+    pitch(0);
+    step(true);
+    check(loads == 4 && sent.back().id == Id::PlayerList, "a movement packet can wake a dormant stand");
+    check(receive(ChangeDimension, std::string_view{"\0", 1}).seen, "remove pending and shown stands on reset");
+    for (int tick = 0; tick < 40; ++tick) {
+        step(false);
+    }
+}
+
+void testStandSchedule() {
+    using namespace leviskull;
+    constexpr std::uint64_t runtime = 220;
+    const auto              carrier = spawn(runtime, -231, 0, "minecraft:armor_stand", 1.0F);
+    const auto   helmet = armor(runtime, SkinTag::String, false, false, "lsk1:p:" + std::string(64, 'b'), -967);
+    StandDisplay display;
+    ActorId      actor   = 1;
+    const auto   advance = [&](int ticks) {
+        for (int i = 0; i < ticks; ++i) {
+            display.refresh({}, {}, actor, {});
+        }
+    };
+    const auto receive = [&](StandClientId id, int type, std::string_view body) {
+        const auto result = display.observe(id, type, body, {});
+        check(result.seen && !result.replacement, "unshown stands do not mask incoming equipment");
+    };
+    display.join(1);
+    display.join(2);
+    advance(500);
+    receive(1, MobArmorEquipment, helmet);
+    advance(1);
+    receive(2, MobArmorEquipment, helmet);
+    advance(10);
+    receive(1, AddActor, carrier);
+    check(!display.needsClients(), "early equipment expires at age 11 after a long idle period");
+    receive(2, AddActor, carrier);
+    check(display.needsClients(), "a different observer's age-10 equipment still matches");
+    receive(1, MobArmorEquipment, helmet);
+    receive(2, ChangeDimension, std::string_view{"\0", 1});
+    check(display.needsClients() && !display.tracksRuntime(2, runtime), "other viewers survive a dimension reset");
+    display.forget(1);
+    check(!display.needsClients(), "forgetting the last active viewer stops the online player scan");
+
+    receive(3, AddActor, carrier);
+    receive(3, MobArmorEquipment, helmet);
+    check(!display.needsClients(), "a pre-join alone does not require online players");
+    advance(200);
+    check(display.tracksRuntime(3, runtime), "retain the pre-join through age 200");
+    receive(3, MoveActorDelta, protocol::previewYaw(runtime, 90.0F).payload);
+    advance(1);
+    check(display.tracksRuntime(3, runtime), "a tracked move postpones a pending expiration");
+    receive(4, AddActor, carrier);
+    receive(4, MobArmorEquipment, helmet);
+    display.join(4);
+    display.join(4);
+    advance(201);
+    check(!display.tracksRuntime(3, runtime) && display.tracksRuntime(4, runtime) && display.needsClients(),
+          "a stale pre-join expires without expiring a joined session");
+    receive(4, MobArmorEquipment, armor(runtime, SkinTag::Absent, true));
+    check(!display.needsClients(), "duplicate joins do not leave a phantom helmet after unequip");
+    receive(4, MobArmorEquipment, helmet);
+    display.clear({});
+    check(!display.needsClients() && !display.tracksRuntime(4, runtime), "clear resets tracked work");
 }
 
 void testTrace() {
@@ -780,13 +823,17 @@ int main(int argc, char** argv) {
             testOverlay();
         } else if (mode == "display") {
             testDisplay();
+        } else if (mode == "schedule") {
+            testStandSchedule();
+        } else if (mode == "active") {
+            testActiveStand();
         } else if (mode == "motion") {
             testMotionReference();
         } else if (mode == "fit") {
             testCalibration();
         } else {
-            throw std::invalid_argument(
-                "Select wire, lifecycle, overlay, display, motion, fit, or golden <fixture directory>.");
+            throw std::invalid_argument("Select wire, lifecycle, overlay, display, schedule, active, motion, fit, or "
+                                        "golden <fixture directory>.");
         }
         return 0;
     } catch (const std::exception& error) {

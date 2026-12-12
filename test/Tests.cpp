@@ -37,11 +37,14 @@
 #include <vector>
 
 void testFrameDisplays();
+void testFrameSelection();
 void testSkinCacheLookup();
 
 namespace leviskull::tests {
 void testBlockRoundCache();
+void testNearbyPruning();
 void testHeadChangeBatch();
+void testHeadTransaction();
 } // namespace leviskull::tests
 
 namespace {
@@ -243,13 +246,46 @@ std::string readBytes(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(input), {}};
 }
 
-void fixtureSql(const std::filesystem::path& path, const std::string& sql) {
+auto openFixture(const std::filesystem::path& path) {
     sqlite3*   raw    = nullptr;
     const auto utf8   = path.u8string();
     const auto result = sqlite3_open(reinterpret_cast<const char*>(utf8.c_str()), &raw);
-    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
-    require(result == SQLITE_OK && sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK,
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    require(result == SQLITE_OK, "open isolated SQLite fixture");
+    return db;
+}
+
+void fixtureSql(const std::filesystem::path& path, const std::string& sql) {
+    const auto db = openFixture(path);
+    require(sqlite3_exec(db.get(), sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK,
             "seed isolated SQLite fixture");
+}
+
+void testHeadCommitFailure() {
+    using namespace leviskull;
+    const TestDatabase file;
+    Store              store(file.path);
+    const auto         texture = *makeTexture(std::string(16384, 'K'), false);
+    store.saveClassic(texture);
+    const Head                 head{texture.key, {0, 0, 0}};
+    const std::array           edits{HeadEdit{{1, 64, 1}, &head}, HeadEdit{{2, 64, 1}, &head}};
+    constexpr std::string_view dimension = "world:Overworld";
+    {
+        // A second reader permits BEGIN IMMEDIATE and the two small writes, but blocks COMMIT.
+        const auto reader = openFixture(file.path);
+        require(sqlite3_exec(reader.get(), "BEGIN; SELECT 1 FROM heads;", nullptr, nullptr, nullptr) == SQLITE_OK,
+                "hold a read transaction against the isolated placement database");
+        bool blocked = false;
+        try {
+            store.writeHeads(dimension, edits);
+        } catch (const std::runtime_error& error) {
+            blocked = std::string_view(error.what()).contains("commit write");
+        }
+        require(blocked && !store.hasHeads(dimension, {0, 0}), "a failed commit rolls back on the writer connection");
+    }
+    store.writeHeads(dimension, edits);
+    require(store.loadChunk(dimension, {0, 0}).size() == edits.size(),
+            "the writer can retry after releasing the reader");
 }
 
 void testStoreFormat() {
@@ -400,8 +436,8 @@ void testChunks() {
             [&](BlockPos pos, const Head&) { return pos != west || west_exists; });
     };
     const auto closest = nearby(1, dimension);
-    require(hasPositions(closest, {west}) && *closest.find(west) == head && reads == 3,
-            "select closest head, with block order breaking ties");
+    require(hasPositions(closest, {west}) && *closest.find(west) == head && reads == 2,
+            "resolve equal-distance blocks by position before reading the farther chunk");
     west_exists = false;
     require(hasPositions(nearby(16, dimension), {east, farther}) && reads == 3,
             "repeat refresh reuses rows, excludes stale or out-of-range blocks");
@@ -458,8 +494,8 @@ void testSparseChunks() {
     const auto denseResult  = scan(dense, dense_reads, 1);
     const auto rowsEqual    = [](const HeadPlacement* a, const HeadPlacement* b) { return *a == *b; };
     require(std::ranges::equal(sparseResult.entries(), denseResult.entries(), rowsEqual) && sparse_reads == 2
-                && dense_reads == 16,
-            "identical output with only occupied chunk SQL reads");
+                && dense_reads == 15,
+            "same rows; even the dense index skips (-2,-2), whose nearest block is 17^2 + 17^2 > 24^2 away");
     require(scan(sparse, sparse_reads, 2).size() == 3 && sparse_reads == 2, "no warm cache requery");
     sparse.evictUnused(480);
     require(sparse.contains(dimension, {-2, -1}) && scan(sparse, sparse_reads, 481).size() == 3 && sparse_reads == 4,
@@ -1574,11 +1610,15 @@ int main(int argc, char** argv) {
         {"chunks", testChunks},
         {"sparse_chunks", testSparseChunks},
         {"chunk_eviction", testChunkEviction},
+        {"nearby_pruning", leviskull::tests::testNearbyPruning},
         {"block_round_cache", leviskull::tests::testBlockRoundCache},
         {"head_change_batch", leviskull::tests::testHeadChangeBatch},
+        {"head_transaction", leviskull::tests::testHeadTransaction},
+        {"head_commit_failure", testHeadCommitFailure},
         {"classic_skin", levi_tests::classic::testClassicSkin},
         {"classic_animation_wire", levi_tests::classic::testClassicAnimationWire},
         {"frames", ::testFrameDisplays},
+        {"frame_selection", ::testFrameSelection},
         {"java", testJava},
         {"remote_io", testRemoteIo},
         {"bedrock_lookup", testBedrockLookup},

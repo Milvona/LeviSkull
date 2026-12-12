@@ -143,7 +143,9 @@ public:
     explicit Trace(TraceMode mode) : mMode(mode) {}
     void                                     feed(int packet, std::string_view payload);
     [[nodiscard]] MoveObservation            move(bool delta, std::string_view payload);
-    void                                     nextTick();
+    void                                     nextTick() { advanceTo(mTick + 1); }
+    void                                     advanceTo(std::uint64_t tick);
+    [[nodiscard]] std::uint64_t              nextExpiry() const noexcept;
     void                                     resetView();
     [[nodiscard]] Stats                      stats() const;
     [[nodiscard]] const StandSample*         find(std::uint64_t runtime) const noexcept;

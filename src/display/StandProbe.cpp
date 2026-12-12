@@ -832,9 +832,18 @@ void Trace::emit(Event event) {
     }
 }
 
-void Trace::nextTick() {
-    ++mTick;
-    std::erase_if(mEarly, [&](const Event& event) { return mTick - event.tick > kEarlyTicks; });
+std::uint64_t Trace::nextExpiry() const noexcept {
+    return mEarly.empty() ? std::numeric_limits<std::uint64_t>::max() : mEarly.front().tick + kEarlyTicks + 1;
+}
+
+void Trace::advanceTo(std::uint64_t tick) {
+    mTick = tick;
+    // Early packets are appended in tick order; only a prefix can expire.
+    if (tick >= nextExpiry()) {
+        const auto keep =
+            std::ranges::find_if(mEarly, [tick](const Event& event) { return tick - event.tick <= kEarlyTicks; });
+        mEarly.erase(mEarly.begin(), keep);
+    }
 }
 
 void Trace::resetView() {

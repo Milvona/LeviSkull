@@ -3,8 +3,11 @@
 #include "world/ChunkCache.h"
 #include "world/HeadChanges.h"
 
+#include <algorithm>
 #include <map>
+#include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace leviskull::tests {
 
@@ -123,6 +126,93 @@ void testBlockRoundCache() {
     }
 }
 
+void testNearbyPruning() {
+    const std::string              dimension = "world:Overworld";
+    const Head                     head{"skin", {0, 0, 0}};
+    std::map<ChunkPos, ChunkHeads> rows;
+    ChunkCache                     cache;
+    for (int x = -40; x <= 40; x += 4) {
+        for (int z = -40; z <= 40; z += 5) {
+            const BlockPos pos{x, 64 + (x + z) % 9, z};
+            const auto     chunk = chunkPosition(pos);
+            cache.load(dimension, chunk);
+            rows[chunk].emplace_back(pos, head);
+        }
+    }
+    const auto load    = [&](ChunkPos chunk) { return rows.at(chunk); };
+    const auto visible = [](BlockPos pos) { return (pos.x + pos.z) % 3 == 0; };
+    for (const Point center : {Point{-16.5F, 66, -1}, Point{0, 64, 0}, Point{15.75F, 63, 16.25F}, Point{8, 90, 8}}) {
+        for (const int radius : {0, 7, 24, 48}) {
+            std::vector<std::pair<double, BlockPos>> ranked;
+            for (const auto& [chunk, placements] : rows) {
+                for (const auto& [pos, value] : placements) {
+                    const double x = pos.x - center.x, y = pos.y - center.y, z = pos.z - center.z;
+                    const double distance = x * x + y * y + z * z;
+                    if (distance <= radius * radius) {
+                        ranked.emplace_back(distance, pos);
+                    }
+                }
+            }
+            std::ranges::sort(ranked);
+            for (const unsigned limit : {0, 1, 7, 16, 32}) {
+                std::vector<BlockPos> expected;
+                std::size_t           checked = 0;
+                for (const auto& [distance, pos] : ranked) {
+                    if (expected.size() >= limit || expected.size() >= NearbyHeads::Capacity) {
+                        break;
+                    }
+                    ++checked;
+                    if (visible(pos)) {
+                        expected.push_back(pos);
+                    }
+                }
+                std::size_t probes = 0;
+                const auto  result =
+                    cache.nearby(dimension, center, radius, limit, load, [&](BlockPos pos, const Head&) {
+                        require(probes < checked && pos == ranked[probes].second,
+                                "probe in exact distance and block order");
+                        ++probes;
+                        return visible(pos);
+                    });
+                require(probes == checked
+                            && std::ranges::equal(
+                                result.entries(), expected, {}, [](const auto* row) { return row->first; }),
+                        "pruning must match an exhaustive 3D sort even when near blocks are stale");
+            }
+        }
+    }
+
+    cache.clear();
+    cache.load(dimension, {0, 0});
+    cache.load(dimension, {-1, 0});
+    cache.load(dimension, {1, 1});
+    std::vector<ChunkPos> reads;
+    const auto            scan = [&](bool firstVisible) {
+        return cache.nearby(
+            dimension,
+            {0, 64, 0},
+            20,
+            1,
+            [&](ChunkPos chunk) {
+                reads.push_back(chunk);
+                return ChunkHeads{{{chunk.x == 0 ? 0 : -1, 64, 0}, head}};
+            },
+            [&](BlockPos pos, const Head&) { return pos.x != 0 || firstVisible; });
+    };
+    require(scan(true).find({0, 64, 0}) && reads == std::vector<ChunkPos>{{0, 0}},
+            "a full view does not load farther occupied chunks");
+    require(scan(false).find({-1, 64, 0}) && reads == std::vector<ChunkPos>{{0, 0}, {-1, 0}},
+            "stale near blocks open the next chunk without reloading warm rows");
+    const auto all = cache.nearby(
+        dimension,
+        {0, 64, 0},
+        20,
+        16,
+        [](ChunkPos) -> ChunkHeads { throw std::runtime_error("corner outside the sphere should not be read"); },
+        [](BlockPos, const Head&) { return true; });
+    require(all.size() == 2, "corners outside the sphere cannot supply a candidate");
+}
+
 void testHeadChangeBatch() {
     const std::string  overworld = "world:Overworld", nether = "world:Nether";
     constexpr BlockPos westA{-16, 64, 0}, westB{-15, 64, 0}, westC{-1, 64, 0};
@@ -145,13 +235,12 @@ void testHeadChangeBatch() {
         bool                         fail       = false;
         bool                         failInsert = false;
 
-        void setHead(std::string_view dim, BlockPos pos, const Head& value) {
+        void writeHeads(std::string_view dim, std::span<const HeadEdit> edits) {
             if (failInsert) {
                 throw std::runtime_error("injected placement failure");
             }
-            db.setHead(dim, pos, value);
+            db.writeHeads(dim, edits);
         }
-        void eraseHead(std::string_view dim, BlockPos pos) { db.eraseHead(dim, pos); }
         bool hasHeads(std::string_view dim, ChunkPos chunk) {
             ++existenceReads[chunk];
             if (fail) {
@@ -195,7 +284,7 @@ void testHeadChangeBatch() {
         }
         return pos == oldItem || pos == newItem || pos == stillHead ? BlockKind::Head : BlockKind::Other;
     };
-    pending.commitDimension(0, overworld, probe, rows, index);
+    require(pending.commitDimension(0, overworld, probe, rows, index), "overworld batch completed");
     require(reads.size() == 9 && std::ranges::all_of(reads, [](const auto& entry) { return entry.second == 1; }),
             "only the final intent is checked, once per position");
     require(rows.existenceReads == std::map<ChunkPos, unsigned>{{west, 1}, {north, 1}},
@@ -209,14 +298,16 @@ void testHeadChangeBatch() {
     rows.fail   = true;
     bool failed = false;
     try {
-        pending.commitDimension(1, nether, probe, rows, index);
+        (void)pending.commitDimension(1, nether, probe, rows, index);
     } catch (const std::runtime_error&) {
         failed = true;
     }
     require(failed && !pending.empty() && index.contains(nether, west), "an occupancy failure keeps the group queued");
     rows.fail = false;
     pending.set(1, westA, true); // A newer intent must not forget that a previous erase committed.
-    pending.commitDimension(1, nether, [](BlockPos) { return BlockKind::Unloaded; }, rows, index);
+    require(pending.commitDimension(
+                1, nether, [](BlockPos) { return BlockKind::Unloaded; }, rows, index),
+            "retry reconciled the nether batch");
     require(pending.empty() && !index.contains(nether, west) && rows.existenceReads[west] == 3,
             "the index still reconciles after a committed erase when the world unloads before retry");
 
@@ -226,17 +317,94 @@ void testHeadChangeBatch() {
     rows.failInsert = true;
     failed          = false;
     try {
-        pending.commitDimension(0, overworld, isHead, rows, index);
+        (void)pending.commitDimension(0, overworld, isHead, rows, index);
     } catch (const std::runtime_error&) {
         failed = true;
     }
     require(failed && !pending.empty() && !index.contains(overworld, empty) && !store.hasHeads(overworld, empty),
             "a failed placement does not leave a phantom occupied chunk");
     rows.failInsert = false;
-    pending.commitDimension(0, overworld, isHead, rows, index);
+    require(pending.commitDimension(0, overworld, isHead, rows, index), "placement retry completed");
     require(pending.empty() && index.contains(overworld, empty) && store.hasHeads(overworld, empty)
                 && !rows.existenceReads.contains(empty),
             "a successful placement retry indexes its chunk without an occupancy query");
+}
+
+void testHeadTransaction() {
+    const std::string  dimension = "world:Overworld";
+    const auto         texture   = *makeTexture(std::string(64 * 64 * 4, '\x11'), false);
+    const auto         missing   = *makeTexture(std::string(64 * 64 * 4, '\x22'), false);
+    const Head         head{texture.key, {0, 0, 0}}, other{missing.key, {90, 0, 0}};
+    constexpr BlockPos oldPos{0, 64, 0}, first{1, 64, 0}, second{2, 64, 0};
+    constexpr ChunkPos chunk{0, 0};
+    Store              store(":memory:");
+    store.saveClassic(texture);
+    ChunkCache  index;
+    HeadChanges pending;
+    const auto  flush = [&] {
+        require(pending.commitDimension(
+                    0,
+                    dimension,
+                    [](BlockPos pos) { return pos.x == 0 ? BlockKind::Other : BlockKind::Head; },
+                    store,
+                    index),
+                "stable world probes complete the group");
+    };
+    const auto fail = [&] {
+        try {
+            flush();
+        } catch (const std::runtime_error& error) {
+            require(std::string_view(error.what()).contains("FOREIGN KEY"), "a real SQLite constraint failed");
+            return;
+        }
+        throw std::runtime_error("expected an invalid second placement to abort the chunk");
+    };
+
+    pending.set(0, first, true, head);
+    pending.set(0, second, true, other);
+    fail();
+    require(!pending.empty() && !index.contains(dimension, chunk) && !store.hasHeads(dimension, chunk),
+            "rollback removes both the provisional index and an earlier successful insert");
+
+    store.setHead(dimension, oldPos, head);
+    index.load(dimension, chunk);
+    const auto nearby = [&] {
+        return index.nearby(
+            dimension,
+            {0, 64, 0},
+            8,
+            16,
+            [&](ChunkPos at) { return store.loadChunk(dimension, at); },
+            [](BlockPos, const Head&) { return true; });
+    };
+    require(nearby().find(oldPos), "warm the original chunk before attempting mixed edits");
+    pending.set(0, oldPos, false);
+    fail();
+    require(!pending.empty() && index.contains(dimension, chunk) && nearby().find(oldPos)
+                && store.loadChunk(dimension, chunk) == ChunkHeads{{oldPos, head}},
+            "a failed mixed batch restores deleted rows and keeps the last committed view");
+    store.saveClassic(missing);
+    flush();
+    const auto result = nearby();
+    require(pending.empty() && result.size() == 2 && result.find(first) && result.find(second)
+                && *result.find(second) == other && !result.find(oldPos),
+            "retry commits the entire group and invalidates warm rows");
+
+    pending.set(0, first, true, other);
+    pending.set(0, second, true, head);
+    const auto replaceEarlier = [&](BlockPos pos) {
+        if (pos == second) {
+            pending.set(0, first, true); // Replaced by a vanilla head while reading the second block.
+        }
+        return BlockKind::Head;
+    };
+    require(!pending.commitDimension(0, dimension, replaceEarlier, store, index) && !pending.empty()
+                && std::ranges::is_permutation(store.loadChunk(dimension, chunk),
+                                               ChunkHeads{{first, head}, {second, other}}),
+            "a reentrant replacement defers the group before using any borrowed edits");
+    flush();
+    require(pending.empty() && store.loadChunk(dimension, chunk) == ChunkHeads{{second, head}},
+            "retry applies the newer intent instead of the discarded placement");
 }
 
 } // namespace leviskull::tests

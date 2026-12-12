@@ -1,12 +1,20 @@
 #pragma once
 
+#include "AudienceDeadlines.h"
 #include "StandProbe.h"
 #include "Wear.h"
 #include "protocol/Packets.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace leviskull {
@@ -25,7 +33,9 @@ public:
     [[nodiscard]] static bool acceptsPacket(int id) noexcept;
     [[nodiscard]] static bool sendingSynthetic() noexcept;
     [[nodiscard]] bool        tracksRuntime(StandClientId id, std::uint64_t runtime) const;
-    [[nodiscard]] bool        needsClients() const noexcept;
+    // Both queries describe the *next* refresh; refresh still advances on ticks without players.
+    [[nodiscard]] bool needsClients() const noexcept;
+    [[nodiscard]] bool needsClient(StandClientId id) const;
 
     struct Observation {
         bool                       seen = false;
@@ -42,13 +52,16 @@ public:
     void clear(const SendTo& send);
 
 private:
+    static constexpr auto          kNever      = std::numeric_limits<std::uint64_t>::max();
+    static constexpr std::uint64_t kRetryTicks = 200;
+
     struct Visual {
         WearActor                       actor;
         std::uint64_t                   born;
         float                           yaw;
         ActorId                         carrier;
         std::int32_t                    marker        = 0;
-        std::uint64_t                   hurt_sequence = 0, hurt_seen = 0;
+        std::uint64_t                   hurt_sequence = 0, hurtExpiry = kNever;
         std::optional<protocol::Packet> spawn_packet{};
         bool                            revealed = false, attached = false, shown = false;
     };
@@ -56,13 +69,19 @@ private:
     struct Entry {
         standprobe::EquipmentOverlay slot;
         std::optional<Visual>        visual{};
-        std::uint64_t                retry_at = 0;
+        std::uint64_t                retry_at         = 0;
+        bool                         waitingForSample = false;
+
+        [[nodiscard]] std::uint64_t deadline() const noexcept;
     };
 
     struct Audience {
         standprobe::Trace              trace{standprobe::TraceMode::Render};
         std::map<std::uint64_t, Entry> entries;
         std::uint64_t                  last_packet = 0, ready_at = 0;
+        std::uint64_t                  refreshAt = kNever;
+
+        [[nodiscard]] std::uint64_t nextExpiry() const noexcept;
     };
 
     static void emit(const Send& send, const protocol::Packet& packet);
@@ -70,9 +89,13 @@ private:
     void        sync(const Send& send, Visual& visual, const standprobe::StandSample& sample);
     void        reconcileObserved(const Send& send, Entry& entry, const standprobe::StandSample* sample);
     void        refreshAudience(const Send& send, Audience& audience, const LoadSkin& load_skin, ActorId& next_actor);
+    void        expireAudiences();
+    void        schedule(Audience& audience) noexcept;
 
     std::unordered_map<StandClientId, Audience> mViewers;
-    std::uint64_t                               mTick = 0;
+    std::uint64_t                               mTick       = 0;
+    std::uint64_t                               mNextExpiry = kNever;
+    AudienceDeadlines<kRetryTicks, kNever>      mDeadlines;
 };
 
 } // namespace leviskull

@@ -1,11 +1,16 @@
+#include "StandFixture.h"
 #include "appearance/ClassicSkin.h"
 #include "appearance/SkinKey.h"
+#include "display/FrameSelection.h"
+#include "display/StandDisplay.h"
 #include "display/Wear.h"
 #include "storage/SkinCache.h"
 #include "storage/Store.h"
 #include "world/BlockRoundCache.h"
 #include "world/ChunkCache.h"
 #include "world/HeadChanges.h"
+
+#include <sqlite3.h>
 
 #include <algorithm>
 #include <array>
@@ -16,7 +21,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
+#include <span>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -64,19 +72,26 @@ static std::uint64_t headChecksum(BlockPos pos, const Head& head) {
 }
 
 static void ground() {
-    const std::string              dimension = "world:Overworld";
+    const std::string dimension = "world:Overworld";
+    Store             store(":memory:");
+    const auto        texture = *makeTexture(std::string(64 * 64 * 4, '\0'), false);
+    store.saveClassic(texture);
+    const Head                     head{texture.key, {0, 0, 0}};
     std::map<ChunkPos, ChunkHeads> rows;
     ChunkCache                     cache;
+    unsigned                       eagerReads = 0, lazyReads = 0;
     for (int chunkX = -2; chunkX <= 1; ++chunkX) {
         for (int chunkZ = -2; chunkZ <= 1; ++chunkZ) {
             const ChunkPos chunk{chunkX, chunkZ};
             cache.load(dimension, chunk);
             for (int x = 0; x < 16; x += 3) {
                 for (int z = 0; z < 16; z += 3) {
-                    rows[chunk].emplace_back(BlockPos{chunkX * 16 + x, 64 + (x + z) % 4, chunkZ * 16 + z},
-                                             Head{"lsk1:c:" + std::string(64, 'a'), {0, 0, 0}});
+                    store.setHead(dimension, {chunkX * 16 + x, 64 + (x + z) % 4, chunkZ * 16 + z}, head);
                 }
             }
+            // Every occupied chunk intersects the original 24-block search square at center(0).
+            rows.emplace(chunk, store.loadChunk(dimension, chunk));
+            ++eagerReads;
         }
     }
     constexpr int radius = 24;
@@ -86,10 +101,19 @@ static void ground() {
     const auto visible      = [](BlockPos pos, const Head&) { return (pos.x + pos.y + pos.z) % 8 != 0; };
     const auto newSelection = [&](Point point) {
         return cache.nearby(
-            dimension, point, radius, NearbyHeads::Capacity, [&](ChunkPos chunk) { return rows.at(chunk); }, visible);
+            dimension,
+            point,
+            radius,
+            NearbyHeads::Capacity,
+            [&](ChunkPos chunk) {
+                ++lazyReads;
+                return store.loadChunk(dimension, chunk);
+            },
+            visible);
     };
-    const auto oldSelection = [&](Point point) {
-        std::vector<std::pair<double, const HeadPlacement*>> ranked;
+    std::vector<std::pair<double, const HeadPlacement*>> ranked;
+    const auto                                           oldSelection = [&](Point point) {
+        ranked.clear();
         const auto toChunk = [](float block) { return static_cast<int>(std::floor(block / 16.0F)); };
         const int  maxX = toChunk(point.x + radius), maxZ = toChunk(point.z + radius);
         for (int x = toChunk(point.x - radius); x <= maxX; ++x) {
@@ -111,46 +135,223 @@ static void ground() {
         }
         const auto order = [](const auto& row) { return std::pair(row.first, row.second->first); };
         std::ranges::make_heap(ranked, std::ranges::greater{}, order);
-        std::map<BlockPos, Head> result;
+        NearbyHeads result;
         while (!ranked.empty() && result.size() < NearbyHeads::Capacity) {
             std::ranges::pop_heap(ranked, std::ranges::greater{}, order);
             const auto* row = ranked.back().second;
             ranked.pop_back();
             if (visible(row->first, row->second)) {
-                result.emplace(*row);
+                result.add(*row);
             }
         }
         return result;
     };
     for (std::size_t i = 0; i < 64; ++i) {
-        const auto owned    = oldSelection(center(i));
-        const auto borrowed = newSelection(center(i));
-        if (borrowed.size() != owned.size() || !std::ranges::all_of(borrowed.entries(), [&](const auto* row) {
-                const auto it = owned.find(row->first);
-                return it != owned.end() && it->second == row->second;
-            })) {
-            throw std::runtime_error("Ground selection differs from the owning baseline");
+        const auto eager = oldSelection(center(i));
+        const auto lazy  = newSelection(center(i));
+        if (!std::ranges::equal(
+                eager.entries(), lazy.entries(), [](const auto* a, const auto* b) { return *a == *b; })) {
+            throw std::runtime_error("Ground selection differs from the exhaustive baseline");
+        }
+        if (!i) {
+            if (eagerReads != 16 || lazyReads != 4 || lazy.size() != NearbyHeads::Capacity) {
+                throw std::runtime_error("Unexpected number of cold chunk reads");
+            }
+            std::cout << "Ground (cold, 576 heads, 16 visible slots): SQLite chunk SELECTs " << eagerReads << " -> "
+                      << lazyReads << '\n';
         }
     }
+    const auto checksum = [](const NearbyHeads& selection) {
+        std::uint64_t sum = 0;
+        for (const auto* row : selection.entries()) {
+            sum = sum * 31 + headChecksum(row->first, row->second);
+        }
+        return sum;
+    };
+    const auto warmReads = lazyReads;
     compare(
-        "Ground (warm cache, 576 placed heads)",
+        "Ground (warm, exhaustive vs lazy, 576 placed heads)",
         12000,
-        [&](std::size_t i) {
-            const auto    selection = oldSelection(center(i));
-            std::uint64_t sum       = 0;
-            for (const auto& [pos, head] : selection) {
-                sum += headChecksum(pos, head);
+        [&](std::size_t i) { return checksum(oldSelection(center(i))); },
+        [&](std::size_t i) { return checksum(newSelection(center(i))); });
+    if (lazyReads != warmReads) {
+        throw std::runtime_error("Unexpected SQLite reads after ground cache warmup");
+    }
+}
+
+static void idleStands() {
+    StandDisplay display;
+    for (StandClientId id = 1; id <= 256; ++id) {
+        display.join(id);
+    }
+    ActorId               actor      = 1;
+    constexpr unsigned    iterations = 50000;
+    std::array<double, 5> samples;
+    for (auto& sample : samples) {
+        const auto start = Clock::now();
+        for (unsigned i = 0; i < iterations; ++i) {
+            if (display.needsClients()) {
+                throw std::runtime_error("Idle stands requested an online player scan");
             }
-            return sum;
-        },
-        [&](std::size_t i) {
-            const auto    selection = newSelection(center(i));
-            std::uint64_t sum       = 0;
-            for (const auto* row : selection.entries()) {
-                sum += headChecksum(row->first, row->second);
+            display.refresh({}, {}, actor, {});
+        }
+        sample = std::chrono::duration<double, std::nano>(Clock::now() - start).count() / iterations;
+    }
+    std::ranges::sort(samples);
+    std::cout << "Stand idle (256 joined, no heads): " << std::fixed << std::setprecision(1) << samples[2]
+              << " ns/tick (median of five)\n";
+}
+
+static void activeStands() {
+    constexpr unsigned                   observers = 32, heads = 16, ticks = 1000;
+    StandDisplay                         display;
+    std::array<StandClientId, observers> viewers;
+    std::iota(viewers.begin(), viewers.end(), 1);
+    const std::string key = "lsk1:c:" + std::string(64, 'b');
+    for (const auto id : viewers) {
+        display.join(id);
+    }
+    for (unsigned i = 0; i < heads; ++i) {
+        const auto carrier = tests::stand::spawn(100 + i, -200 - static_cast<int>(i), 0, "minecraft:armor_stand", 1.0F);
+        const auto slot    = tests::stand::armor(100 + i, standprobe::SkinTag::String, false, false, key, -967);
+        for (const auto id : viewers) {
+            (void)display.observe(id, standprobe::AddActor, carrier, {});
+            (void)display.observe(id, standprobe::MobArmorEquipment, slot, {});
+        }
+    }
+    ActorId                      actor = ActorId{1} << 61;
+    unsigned                     scans = 0, indexed = 0, loads = 0, packets = 0, masks = 0;
+    const auto                   skin       = std::make_shared<const std::string>("stand benchmark skin");
+    const std::string            changedKey = "lsk1:c:" + std::string(64, 'c');
+    const StandDisplay::LoadSkin load       = [&](std::string_view requested) {
+        ++loads;
+        return requested == key || requested == changedKey ? skin : nullptr;
+    };
+    const StandDisplay::SendTo send = [&](StandClientId, const protocol::Packet& packet) {
+        ++packets;
+        masks += packet.id == protocol::PacketId::MobArmorEquipment;
+    };
+    std::array<StandClientId, observers> due;
+    const auto                           refresh = [&] {
+        unsigned count = 0;
+        if (display.needsClients()) {
+            ++scans;
+            for (const auto id : viewers) {
+                if (display.needsClient(id)) {
+                    due[count++] = id;
+                }
             }
-            return sum;
-        });
+        }
+        indexed += count;
+        display.refresh(std::span(due).first(count), load, actor, send);
+    };
+    for (unsigned tick = 0; tick < 80; ++tick) {
+        refresh();
+    }
+    if (masks != observers * heads || loads != masks) {
+        throw std::runtime_error("Stand benchmark did not finish displaying every helmet");
+    }
+    std::array<double, 5> samples;
+    scans = indexed = loads = packets = 0;
+    for (auto& sample : samples) {
+        const auto start = Clock::now();
+        for (unsigned tick = 0; tick < ticks; ++tick) {
+            refresh();
+        }
+        sample = std::chrono::duration<double, std::nano>(Clock::now() - start).count() / ticks;
+    }
+    if (scans || loads || packets) {
+        throw std::runtime_error("Stable stands requested players, loaded a skin or sent a packet");
+    }
+    std::ranges::sort(samples);
+    std::cout << "Stand steady (32 observers x 16 displayed): player scans " << scans << " in "
+              << ticks * samples.size() << " ticks, " << samples[2] << " ns/tick (median of five)\n";
+    const auto replacement = tests::stand::armor(100, standprobe::SkinTag::String, false, false, changedKey, -967);
+    const auto target      = viewers.back();
+    (void)display.observe(
+        target, standprobe::MobArmorEquipment, replacement, [&](const auto& packet) { send(target, packet); });
+    refresh();
+    if (scans != 1 || indexed != 1 || loads != 1) {
+        throw std::runtime_error("Changing one helmet must wake only the affected observer");
+    }
+    std::cout << "Stand equipment change: indexed recipients " << viewers.size() << " -> " << indexed << '\n';
+}
+
+static void activeFrames() {
+    constexpr unsigned observers = 32, ticks = 1000, visible = 16;
+    struct Entry {
+        std::uint64_t observed_at = 0, retry_at = 0;
+        unsigned      id = 0;
+    };
+    struct Counts {
+        unsigned      rankings = 0, visits = 0, checks = 0;
+        std::uint64_t checksum = 0;
+    };
+    std::map<BlockPos, Entry> frames;
+    for (int x = -8; x < 8; ++x) {
+        for (int z = -4; z < 4; ++z) {
+            frames.try_emplace({x, 64, z}, Entry{.id = static_cast<unsigned>(frames.size() + 1)});
+        }
+    }
+    const auto ready  = [](BlockPos) { return true; };
+    const auto retire = [](BlockPos, Entry&, bool) {};
+    // Force the old per-tick ranking policy or run the production scheduler on the same stationary views.
+    const auto run = [&](bool reuse) {
+        Counts                                  count;
+        std::array<frame::Selection, observers> views;
+        for (unsigned tick = 20; tick < 20 + ticks; ++tick) {
+            for (unsigned id = 0; id < observers; ++id) {
+                const Point feet{static_cast<float>(id % 8) - 4, 64, static_cast<float>(id / 8) - 2};
+                auto&       view = views[id];
+                if (!reuse || view.needsRanking(feet, tick)) {
+                    view.rebuild(feet, tick, frames, retire, ready);
+                    ++count.rankings;
+                } else if (view.needsPrune(tick)) {
+                    view.prune(tick, frames, ready);
+                }
+                if (reuse && !view.needsVisit(tick)) {
+                    continue;
+                }
+                for (const auto pos : view.positions()) {
+                    ++count.visits;
+                    // Simulate the authoritative face check without constructing SDK objects.
+                    if (frame::Selection::verificationDue(tick)) {
+                        ++count.checks;
+                        count.checksum = count.checksum * 31 + (pos.x + 8) * 16 + pos.z + 4;
+                    }
+                }
+                view.settle();
+            }
+        }
+        return count;
+    };
+    const auto before = run(false), after = run(true);
+    if (before.rankings != observers * ticks || after.rankings != observers
+        || before.visits != observers * ticks * visible || after.visits != before.visits / 5
+        || before.checks != after.visits || before.checks != after.checks || before.checksum != after.checksum) {
+        throw std::runtime_error("Frame selection or periodic validation changed during steady refresh");
+    }
+    std::cout << "Frame steady (32 observers x 128 tracked, 1000 ticks): rankings " << before.rankings << " -> "
+              << after.rankings << ", selected visits " << before.visits << " -> " << after.visits
+              << ", simulated validation checks " << after.checks << " (unchanged)\n";
+
+    frame::Selection moving;
+    const auto       selectMoving = [&](std::size_t tick, bool borrow) {
+        const Point   feet{static_cast<float>(tick % 64) / 8 - 4, 64, 0};
+        const auto    ranked    = moving.rebuild(feet, tick, frames, retire, ready);
+        const auto    positions = moving.positions();
+        std::uint64_t checksum  = 0;
+        for (std::size_t i = 0; i < positions.size(); ++i) {
+            const auto& row = borrow ? *ranked[i] : frames.at(positions[i]);
+            checksum        = checksum * 31 + row.id;
+        }
+        return checksum;
+    };
+    compare(
+        "Frame movement (map relookup vs same-tick rows, 128 tracked)",
+        8000,
+        [&](std::size_t tick) { return selectMoving(tick, false); },
+        [&](std::size_t tick) { return selectMoving(tick, true); });
 }
 
 static void wear() {
@@ -342,6 +543,22 @@ static void worldQueryCounts() {
 }
 
 static void placementQueryCounts() {
+    // Count real commits, not calls to a batch API. The hook is confined to this benchmark's connections.
+    static unsigned commits = 0;
+    const auto      attach  = +[](sqlite3* db, char**, const sqlite3_api_routines*) {
+        sqlite3_commit_hook(
+            db,
+            [](void*) {
+                ++commits;
+                return 0;
+            },
+            nullptr);
+        return SQLITE_OK;
+    };
+    const auto extension = reinterpret_cast<void (*)()>(attach);
+    if (sqlite3_auto_extension(extension) != SQLITE_OK) {
+        throw std::runtime_error("Could not attach the SQLite commit counter");
+    }
     constexpr int     chunks = 4, blocks = 64;
     const std::string dimension = "world:Overworld";
     const auto        texture   = *makeTexture(std::string(64 * 64 * 4, '\0'), false);
@@ -350,8 +567,7 @@ static void placementQueryCounts() {
         Store    db{":memory:"};
         unsigned existenceReads = 0;
 
-        void setHead(std::string_view dim, BlockPos pos, const Head& value) { db.setHead(dim, pos, value); }
-        void eraseHead(std::string_view dim, BlockPos pos) { db.eraseHead(dim, pos); }
+        void writeHeads(std::string_view dim, std::span<const HeadEdit> edits) { db.writeHeads(dim, edits); }
         bool hasHeads(std::string_view dim, ChunkPos chunk) {
             ++existenceReads;
             return db.hasHeads(dim, chunk);
@@ -367,26 +583,29 @@ static void placementQueryCounts() {
             index.load(dimension, {cx, 0});
             for (int i = 0; i < blocks; ++i) {
                 const BlockPos pos{cx * 16 + i % 8, 64, i / 8};
-                rows.setHead(dimension, pos, head);
+                rows.db.setHead(dimension, pos, head);
                 positions.push_back(pos);
                 if (batch) {
                     pending.set(0, pos, false);
                 }
             }
         }
+        commits                = 0;
         unsigned   chunkProbes = 0;
         const auto read        = [&](BlockPos) {
             ++chunkProbes;
             return BlockKind::Other;
         };
         if (batch) {
-            pending.commitDimension(0, dimension, read, rows, index);
+            if (!pending.commitDimension(0, dimension, read, rows, index)) {
+                throw std::runtime_error("Unexpected change during the placement benchmark");
+            }
         } else {
             for (const auto pos : positions) {
                 const auto chunk = chunkPosition(pos);
                 if (read(pos) != BlockKind::Unloaded && read(pos) != BlockKind::Head
                     && index.contains(dimension, chunk)) {
-                    rows.eraseHead(dimension, pos);
+                    rows.db.eraseHead(dimension, pos);
                     if (rows.hasHeads(dimension, chunk)) {
                         index.invalidate(dimension, chunk);
                     } else {
@@ -398,17 +617,19 @@ static void placementQueryCounts() {
         if (!rows.db.occupiedChunks().empty() || !pending.empty()) {
             throw std::runtime_error("Expected all placements to be removed");
         }
-        return std::pair{chunkProbes, rows.existenceReads};
+        return std::tuple{chunkProbes, rows.existenceReads, commits};
     };
 
-    const auto [oldChunk, oldSql] = run(false);
-    const auto [newChunk, newSql] = run(true);
-    if (oldChunk != 2 * chunks * blocks || oldSql != chunks * blocks || newChunk != chunks * blocks
-        || newSql != chunks) {
+    const auto [oldChunk, oldSql, oldCommits] = run(false);
+    const auto [newChunk, newSql, newCommits] = run(true);
+    sqlite3_cancel_auto_extension(extension);
+    if (oldChunk != 2 * chunks * blocks || oldSql != chunks * blocks || newChunk != chunks * blocks || newSql != chunks
+        || oldCommits != chunks * blocks || newCommits != chunks) {
         throw std::runtime_error("Unexpected placement query count");
     }
     std::cout << "Remove 256 heads across 4 chunks: chunk probes " << oldChunk << " -> " << newChunk
-              << ", SQLite occupancy SELECTs " << oldSql << " -> " << newSql << '\n';
+              << ", SQLite occupancy SELECTs " << oldSql << " -> " << newSql << ", commits " << oldCommits << " -> "
+              << newCommits << '\n';
 }
 
 } // namespace leviskull::benchmarks
@@ -416,6 +637,9 @@ static void placementQueryCounts() {
 int main() {
     try {
         leviskull::benchmarks::ground();
+        leviskull::benchmarks::idleStands();
+        leviskull::benchmarks::activeStands();
+        leviskull::benchmarks::activeFrames();
         leviskull::benchmarks::wear();
         leviskull::benchmarks::wearDimensionCounts();
         leviskull::benchmarks::warmSkin();

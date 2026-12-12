@@ -8,8 +8,10 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace leviskull {
 
@@ -47,6 +49,7 @@ public:
     }
 
     void clear() {
+        mFrontier.clear();
         mCandidates.clear();
         mResident.clear();
         mDimensions.clear();
@@ -83,65 +86,37 @@ public:
             return {};
         }
 
-        const auto toChunk = [](double block) {
-            constexpr double minBlock = std::numeric_limits<int>::min();
-            constexpr double maxBlock = std::numeric_limits<int>::max();
-            return static_cast<int>(std::floor(std::clamp(block, minBlock, maxBlock) / 16.0));
-        };
-        const auto minX          = toChunk(static_cast<double>(center.x) - radius);
-        const auto minZ          = toChunk(static_cast<double>(center.z) - radius);
-        const auto maxX          = toChunk(static_cast<double>(center.x) + radius);
-        const auto maxZ          = toChunk(static_cast<double>(center.z) + radius);
         const auto radiusSquared = static_cast<double>(radius) * radius;
+        collectChunks(dim->second, center, radius, radiusSquared);
         mCandidates.clear();
-        const auto readEntry = [&](ChunkPos chunk, Entry& entry) {
-            if (!entry.heads) {
-                auto heads = read(chunk);
-                mResident.push_back(&entry);
-                entry.residentIndex = mResident.size() - 1;
-                entry.heads.emplace(std::move(heads));
-            }
-            entry.lastSeen = frame;
-            for (const auto& placement : *entry.heads) {
-                const auto& pos      = placement.first;
-                const auto  dx       = static_cast<double>(pos.x) - center.x;
-                const auto  dy       = static_cast<double>(pos.y) - center.y;
-                const auto  dz       = static_cast<double>(pos.z) - center.z;
-                const auto  distance = dx * dx + dy * dy + dz * dz;
-                if (distance <= radiusSquared) {
-                    mCandidates.push_back({distance, &placement});
-                }
-            }
-        };
-        const auto area = static_cast<std::uint64_t>(maxX - minX + 1) * (maxZ - minZ + 1);
-        if (area > dim->second.size()) {
-            for (auto& [chunk, entry] : dim->second) {
-                if (chunk.x >= minX && chunk.x <= maxX && chunk.z >= minZ && chunk.z <= maxZ) {
-                    readEntry(chunk, entry);
-                }
-            }
-        } else {
-            for (int x = minX; x <= maxX; ++x) {
-                for (int z = minZ; z <= maxZ; ++z) {
-                    if (const auto it = dim->second.find({x, z}); it != dim->second.end()) {
-                        readEntry(it->first, it->second);
-                    }
-                }
-            }
-        }
-
-        const auto rank = [](const RankedHead& head) { return std::pair(head.distance, head.placement->first); };
-        std::ranges::make_heap(mCandidates, std::ranges::greater{}, rank);
         NearbyHeads result;
-        const auto  cap = std::min(limit, NearbyHeads::Capacity);
-        while (!mCandidates.empty() && result.size() < cap) {
-            std::ranges::pop_heap(mCandidates, std::ranges::greater{}, rank);
-            const auto* placement = mCandidates.back().placement;
-            mCandidates.pop_back();
-            if (visible(placement->first, placement->second)) {
-                result.add(*placement);
+        const auto  cap  = std::min(limit, NearbyHeads::Capacity);
+        auto        next = mFrontier.begin();
+        while (result.size() < cap) {
+            // Expand ties first: an unseen block at the same distance can win on position.
+            if (next != mFrontier.end() && (mCandidates.empty() || next->distance <= mCandidates.front().distance)) {
+                auto& entry = *next->entry;
+                if (!entry.heads) {
+                    auto heads = read(next->chunk);
+                    mResident.push_back(&entry);
+                    entry.residentIndex = mResident.size() - 1;
+                    entry.heads.emplace(std::move(heads));
+                }
+                entry.lastSeen = frame;
+                addCandidates(*entry.heads, center, radiusSquared);
+                ++next;
+            } else if (!mCandidates.empty()) {
+                std::pop_heap(mCandidates.begin(), mCandidates.end(), farther);
+                const auto* placement = mCandidates.back().placement;
+                mCandidates.pop_back();
+                if (visible(placement->first, placement->second)) {
+                    result.add(*placement);
+                }
+            } else {
+                break;
             }
         }
+        mFrontier.clear();
         mCandidates.clear();
         return result;
     }
@@ -153,11 +128,6 @@ private:
         std::optional<ChunkHeads> heads;
         std::size_t               residentIndex = 0;
         std::uint64_t             lastSeen      = 0;
-    };
-
-    struct RankedHead {
-        double               distance;
-        const HeadPlacement* placement;
     };
 
     struct ChunkHash {
@@ -174,6 +144,87 @@ private:
         }
     };
 
+    using ChunkIndex = std::unordered_map<ChunkPos, Entry, ChunkHash>;
+
+    struct RankedChunk {
+        double   distance;
+        ChunkPos chunk;
+        Entry*   entry;
+    };
+
+    struct RankedHead {
+        double               distance;
+        const HeadPlacement* placement;
+    };
+
+    static bool farther(const RankedHead& a, const RankedHead& b) noexcept {
+        return a.distance == b.distance ? a.placement->first > b.placement->first : a.distance > b.distance;
+    }
+
+    void addCandidates(const ChunkHeads& heads, Point center, double radiusSquared) {
+        const auto previous = mCandidates.size();
+        for (const auto& placement : heads) {
+            const auto& pos      = placement.first;
+            const auto  dx       = static_cast<double>(pos.x) - center.x;
+            const auto  dy       = static_cast<double>(pos.y) - center.y;
+            const auto  dz       = static_cast<double>(pos.z) - center.z;
+            const auto  distance = dx * dx + dy * dy + dz * dz;
+            if (distance <= radiusSquared) {
+                mCandidates.push_back({distance, &placement});
+            }
+        }
+        // Build a dense first chunk in linear time; small additions need not rebuild the existing heap.
+        if (mCandidates.size() - previous > previous) {
+            std::make_heap(mCandidates.begin(), mCandidates.end(), farther);
+        } else {
+            for (auto i = previous; i < mCandidates.size(); ++i) {
+                std::push_heap(mCandidates.begin(), mCandidates.begin() + i + 1, farther);
+            }
+        }
+    }
+
+    void collectChunks(ChunkIndex& chunks, Point center, int radius, double radiusSquared) {
+        const auto toChunk = [](double block) {
+            constexpr double minBlock = std::numeric_limits<int>::min();
+            constexpr double maxBlock = std::numeric_limits<int>::max();
+            return static_cast<int>(std::floor(std::clamp(block, minBlock, maxBlock) / 16.0));
+        };
+        const auto minX = toChunk(static_cast<double>(center.x) - radius);
+        const auto minZ = toChunk(static_cast<double>(center.z) - radius);
+        const auto maxX = toChunk(static_cast<double>(center.x) + radius);
+        const auto maxZ = toChunk(static_cast<double>(center.z) + radius);
+        mFrontier.clear();
+        const auto consider = [&](ChunkPos chunk, Entry& entry) {
+            // Positions are integer block coordinates. Y is unknown until the rows are loaded.
+            const double x        = static_cast<double>(chunk.x) * 16;
+            const double z        = static_cast<double>(chunk.z) * 16;
+            const double dx       = std::clamp<double>(center.x, x, x + 15) - center.x;
+            const double dz       = std::clamp<double>(center.z, z, z + 15) - center.z;
+            const double distance = dx * dx + dz * dz;
+            if (distance <= radiusSquared) {
+                mFrontier.push_back({distance, chunk, &entry});
+            }
+        };
+        const auto area = static_cast<std::uint64_t>(maxX - minX + 1) * (maxZ - minZ + 1);
+        if (area > chunks.size()) {
+            for (auto& [chunk, entry] : chunks) {
+                if (chunk.x >= minX && chunk.x <= maxX && chunk.z >= minZ && chunk.z <= maxZ) {
+                    consider(chunk, entry);
+                }
+            }
+        } else {
+            for (int x = minX; x <= maxX; ++x) {
+                for (int z = minZ; z <= maxZ; ++z) {
+                    if (const auto it = chunks.find({x, z}); it != chunks.end()) {
+                        consider(it->first, it->second);
+                    }
+                }
+            }
+        }
+
+        std::ranges::sort(mFrontier, {}, &RankedChunk::distance);
+    }
+
     void release(Entry& entry) {
         if (!entry.heads) {
             return;
@@ -186,9 +237,10 @@ private:
     }
 
     // Node addresses survive index growth; removals unlink resident pointers before erasing nodes.
-    std::map<std::string, std::unordered_map<ChunkPos, Entry, ChunkHash>, std::less<>> mDimensions;
-    std::vector<Entry*>                                                                mResident;
-    std::vector<RankedHead>                                                            mCandidates;
+    std::map<std::string, ChunkIndex, std::less<>> mDimensions;
+    std::vector<Entry*>                            mResident;
+    std::vector<RankedChunk>                       mFrontier;
+    std::vector<RankedHead>                        mCandidates;
 };
 
 } // namespace leviskull
