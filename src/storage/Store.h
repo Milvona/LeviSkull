@@ -45,6 +45,7 @@ public:
     ~Store();
 
     void                                     saveClassic(const Texture& texture);
+    [[nodiscard]] std::string                saveClassic(ClassicSkinView skin);
     [[nodiscard]] std::optional<std::string> savePersona(const AvatarAppearance& appearance);
     [[nodiscard]] std::optional<std::string> saveModel(const HeadModel& model);
     [[nodiscard]] bool                       hasSkin(std::string_view key) const;
@@ -65,8 +66,10 @@ private:
     };
     struct Queries;
     [[nodiscard]] std::optional<SkinVisual>
-         loadVisual(SkinKeyView key, bool masked, std::unique_ptr<PersonaPatch>& alternate) const;
-    void writeSkin(std::string_view key, std::string_view payload);
+    loadVisual(SkinKeyView key, bool masked, std::unique_ptr<PersonaPatch>& alternate) const;
+
+    void        writeSkin(std::string_view key, std::string_view payload);
+    std::string writeClassic(ClassicSkinView skin, std::optional<std::string_view> expectedKey);
 
     std::unique_ptr<sqlite3, CloseDatabase> mDb;
     std::unique_ptr<Queries>                mQueries;

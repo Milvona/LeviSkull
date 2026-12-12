@@ -8,6 +8,7 @@
 #include "storage/Store.h"
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -131,4 +132,39 @@ void testSkinProjection() {
     }
     require(many.size() == keys.size() && many.bytes() < keys.size() * (65536 + 1024),
             "large animated-only audience holds one geometry per skin");
+}
+
+void testClassicTransparency() {
+    using namespace leviskull;
+    Store store(":memory:");
+    for (const int width : {64, 128}) {
+        const int   scale = width / 64;
+        std::string rgba(static_cast<std::size_t>(width * width * 4), '\xff');
+        const auto  alpha = [&](int x, int y) -> char& {
+            return rgba[static_cast<std::size_t>((y * scale * width + x * scale) * 4 + 3)];
+        };
+        alpha(8, 8)        = 0;      // Transparent base face.
+        alpha(8, 0)        = '\x51'; // Translucent top.
+        alpha(40, 8)       = 0;      // Transparent hat layer.
+        const auto texture = makeTexture(rgba, width == 128);
+        const auto view    = inspectTexture(rgba, width, width, 4, width == 128);
+        require(texture && view && view->rgba.data() == rgba.data() && store.saveClassic(*view) == texture->key,
+                "a borrowed native atlas gives the same identity as an owned texture");
+        rgba.clear(); // The stored payload must not borrow the native buffer.
+
+        SkinCache  cache;
+        const auto placed   = cache.get(store, texture->key, false);
+        const auto animated = cache.animated(store, texture->key);
+        require(placed && animated && animated.get() == &std::get<ClassicVisual>(*placed).wire
+                    && cache.get(store, texture->key, true) == placed,
+                "placement and mounted displays reuse the same classic texture, with or without the pack");
+
+        protocol::SpawnBatch batch;
+        const auto&          list    = batch.list({}, 1, animated);
+        const auto           entries = readAppearances(list.id, list.payload);
+        require(entries && entries->size() == 1 && entries->front().skin_id == texture->key
+                    && entries->front().full_id == texture->key
+                    && entries->front().before_full_id.find(texture->skin.rgba) != std::string::npos,
+                "skin preload preserves the original identity and all RGBA bytes, including alpha");
+    }
 }

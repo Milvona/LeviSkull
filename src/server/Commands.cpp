@@ -2,6 +2,7 @@
 #include "Plugin.h"
 #include "ServerMessages.h"
 #include "appearance/Appearance.h"
+#include "commands/LookupBatch.h"
 #include "lookup/JavaSkin.h"
 
 #include "ll/api/command/CommandHandle.h"
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <functional>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -50,40 +52,6 @@ CommandAccess loadCommandAccess(const std::filesystem::path& path) {
         }
     }
     throw std::runtime_error("invalid or unreadable command-access.json (expected at most 4096 bytes)");
-}
-
-msg::Text javaErrorText(JavaError error) {
-    switch (error) {
-    case JavaError::UnknownPlayer:
-        return msg::kJavaPlayerNotFound;
-    case JavaError::NoSkin:
-        return msg::kJavaNoSkin;
-    case JavaError::MissingTexture:
-        return msg::kJavaTextureNotFound;
-    case JavaError::InvalidTexture:
-        return msg::kJavaInvalidTexture;
-    case JavaError::Unavailable:
-        return msg::kMojangUnavailable;
-    }
-    return msg::kJavaLookupFailed;
-}
-
-msg::Text bedrockErrorText(BedrockError error) {
-    switch (error) {
-    case BedrockError::InvalidGamertag:
-        return msg::kInvalidGamertag;
-    case BedrockError::UnknownGamertag:
-        return msg::kUnknownGamertag;
-    case BedrockError::NoModel:
-        return msg::kNoModel;
-    case BedrockError::UnsupportedModel:
-        return msg::kUnsupportedModel;
-    case BedrockError::ResolverUnavailable:
-        return msg::kXboxUnavailable;
-    case BedrockError::ModelUnavailable:
-        return msg::kModelUnavailable;
-    }
-    return msg::kBedrockLookupFailed;
 }
 
 } // namespace
@@ -239,59 +207,45 @@ void LeviSkull::requestBedrock(Player& player, Viewer& state, std::string_view n
     reply(player, msg::kBedrockSearching);
 }
 
-template <typename Worker, typename Request, typename KeyOf, typename Deliver>
-void LeviSkull::deliverLookups(TickPlayers&           audience,
-                               std::optional<Worker>& worker,
-                               std::optional<Request> Viewer::* slot,
-                               KeyOf                            keyOf,
-                               Deliver                          deliver) {
-    if (!worker) {
+void LeviSkull::deliverLookups(TickPlayers& audience) {
+    LookupBatch java(mJava);
+    LookupBatch bedrock(mBedrock);
+    if (mViewers.empty() || (java.empty() && bedrock.empty())) {
         return;
     }
-    using Completion     = typename Worker::Completion;
-    const auto completed = worker->takeCompleted();
-    if (completed.empty()) {
-        return;
-    }
+    const LookupContext context{*mStore, mSkins, serverLanguage()};
     for (auto* player : audience.get()) {
-        const auto viewer = mViewers.find(player->getUuid());
-        if (viewer == mViewers.end()) {
-            continue;
-        }
-        auto& request = viewer->second.*slot;
-        if (!request) {
-            continue;
-        }
-        const auto result = std::ranges::find(completed, std::invoke(keyOf, *request), &Completion::key);
-        if (result == completed.end()) {
-            continue;
-        }
-        auto consumed = std::move(*request);
-        request.reset();
-        try {
-            deliver(*player, consumed, *result->result);
-        } catch (const std::exception& error) {
-            reportCreateError(*player, error);
-        }
+        const auto id    = player->getUuid();
+        const auto issue = [&]<typename Request>(const Request& request, const LookupOutcome& outcome) {
+            if (const auto* error = std::get_if<msg::Text>(&outcome)) {
+                reply(*player, *error);
+                return;
+            }
+            const auto& head = std::get<LookupHead>(outcome);
+            if constexpr (std::is_same_v<Request, BedrockRequest>) {
+                giveHeadItem(*player, head.key, msg::kPlayerHead.get(context.language, request.display_name));
+            } else {
+                giveHeadItem(*player, head.key, head.title);
+            }
+        };
+        const auto deliver = [&](auto& batch, auto slot, auto keyOf) {
+            if (batch.empty()) {
+                return;
+            }
+            // Calling the game for the first receipt can invalidate the viewer iterator.
+            const auto viewer = mViewers.find(id);
+            if (viewer == mViewers.end()) {
+                return;
+            }
+            try {
+                batch.deliver(viewer->second.*slot, keyOf, context, issue);
+            } catch (const std::exception& error) {
+                reportCreateError(*player, error);
+            }
+        };
+        deliver(java, &Viewer::java_request, std::identity{});
+        deliver(bedrock, &Viewer::bedrock_request, &BedrockRequest::key);
     }
-}
-
-void LeviSkull::deliverBedrock(TickPlayers& audience) {
-    deliverLookups(audience,
-                   mBedrock,
-                   &Viewer::bedrock_request,
-                   &BedrockRequest::key,
-                   [this](Player& player, const BedrockRequest& request, const BedrockResult& result) {
-                       if (const auto* error = std::get_if<BedrockError>(&result)) {
-                           reply(player, bedrockErrorText(*error));
-                           return;
-                       }
-                       if (const auto id = mStore->saveModel(std::get<HeadModel>(result))) {
-                           giveHeadItem(player, *id, msg::kPlayerHead.get(serverLanguage(), request.display_name));
-                       } else {
-                           reply(player, msg::kModelSaveFailed);
-                       }
-                   });
 }
 
 void LeviSkull::requestJava(Player& player, Viewer& state, JavaSource source, std::string_view value) {
@@ -315,35 +269,15 @@ void LeviSkull::requestJava(Player& player, Viewer& state, JavaSource source, st
     reply(player, msg::kJavaSearching);
 }
 
-void LeviSkull::deliverJava(TickPlayers& audience) {
-    deliverLookups(audience,
-                   mJava,
-                   &Viewer::java_request,
-                   std::identity{},
-                   [this](Player& player, const JavaKey&, const JavaResult& result) {
-                       if (const auto* error = std::get_if<JavaError>(&result)) {
-                           reply(player, javaErrorText(*error));
-                           return;
-                       }
-                       const auto& skin     = std::get<JavaSkin>(result);
-                       const auto  language = serverLanguage();
-                       const auto  title = skin.player_name.empty() ? std::string(msg::kJavaTextureHead.get(language))
-                                                                    : msg::kPlayerHead.get(language, skin.player_name);
-                       giveHead(player, skin.texture, title);
-                   });
-}
-
 void LeviSkull::giveBedrockHead(Player& player, const Player& source) {
-    if (const auto texture = native::texture(source)) {
-        giveHead(player, *texture, msg::kPlayerHead.get(serverLanguage(), source.getRealName()));
-    } else {
+    const auto skin = native::texture(source);
+    if (!skin) {
         reply(player, msg::kUnsupportedBedrockSkin);
+        return;
     }
-}
-
-void LeviSkull::giveHead(Player& player, const Texture& texture, std::string_view title) {
-    mStore->saveClassic(texture);
-    giveHeadItem(player, texture.key, title);
+    const auto key = mStore->saveClassic(*skin);
+    mSkins.noticeSaved(key);
+    giveHeadItem(player, key, msg::kPlayerHead.get(serverLanguage(), source.getRealName()));
 }
 
 void LeviSkull::givePersonaHead(Player& player, const AvatarAppearance& appearance) {
@@ -356,11 +290,11 @@ void LeviSkull::givePersonaHead(Player& player, const AvatarAppearance& appearan
         reply(player, msg::kPersonaSaveFailed);
         return;
     }
+    mSkins.noticeSaved(*key);
     giveHeadItem(player, *key, msg::kPersonaHead.get(serverLanguage()));
 }
 
 void LeviSkull::giveHeadItem(Player& player, const std::string& key, std::string_view title) {
-    mSkins.noticeSaved(key);
     bool synced = true;
     try {
         if (!native::give(player, key, title)) {

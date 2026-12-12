@@ -6,6 +6,7 @@
 #include "WearAudience.h"
 #include "appearance/Appearance.h"
 #include "commands/CommandAccess.h"
+#include "commands/LookupBatch.h"
 #include "display/HeadView.h"
 #include "display/StandDisplay.h"
 #include "lookup/BedrockLookup.h"
@@ -83,10 +84,6 @@ private:
         AvatarSkinIds     ids;
         AvatarForm        form;
     };
-    struct BedrockRequest {
-        std::string key;
-        std::string display_name;
-    };
     struct Viewer {
         WearView                      wear;
         HelmetWear                    helmet;
@@ -133,18 +130,10 @@ private:
     static void    reportCreateError(Player& sender, const std::exception& error);
     void           requestJava(Player& player, Viewer& state, JavaSource source, std::string_view value);
     void           requestBedrock(Player& player, Viewer& state, std::string_view name);
-    void           deliverJava(TickPlayers& audience);
-    void           deliverBedrock(TickPlayers& audience);
-    template <typename Worker, typename Request, typename KeyOf, typename Deliver>
-    void deliverLookups(TickPlayers&           audience,
-                        std::optional<Worker>& worker,
-                        std::optional<Request> Viewer::* slot,
-                        KeyOf                            keyOf,
-                        Deliver                          deliver);
-    void giveBedrockHead(Player& player, const Player& source);
-    void giveHead(Player& player, const Texture& texture, std::string_view title);
-    void givePersonaHead(Player& player, const AvatarAppearance& appearance);
-    void giveHeadItem(Player& player, const std::string& key, std::string_view title);
+    void           deliverLookups(TickPlayers& audience);
+    void           giveBedrockHead(Player& player, const Player& source);
+    void           givePersonaHead(Player& player, const AvatarAppearance& appearance);
+    void           giveHeadItem(Player& player, const std::string& key, std::string_view title);
 
     static AvatarAnchor previewAnchor(const Player& player);
     void handleAvatar(Player& viewer, Viewer& state, CommandOutput& output, std::span<const std::string_view> args);

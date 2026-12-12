@@ -290,11 +290,11 @@ void LeviSkull::refresh(TickPlayers& audience) {
             std::erase_if(mAvatarRejoins, [&](const auto& e) { return e.second.expires <= now; });
         }
         mChunks.evictUnused(mFrame);
+        // Drain completed requests even after the last player leaves, freeing the bounded queues.
+        deliverLookups(audience);
         if (mViewers.empty()) {
             return;
         }
-        deliverJava(audience);
-        deliverBedrock(audience);
         protocol::SpawnBatch batch;
         for (auto* player : audience.get()) {
             const auto it = mViewers.find(player->getUuid());

@@ -26,7 +26,7 @@ inline constexpr ActorId kFirstActor = ActorId{1} << 61;
 
 // All appearance/inventory/world calls are made on the server thread.
 [[nodiscard]] Point                                   feet(const Player& player);
-[[nodiscard]] std::optional<Texture>                  texture(const Player& player);
+[[nodiscard]] std::optional<ClassicSkinView>          texture(const Player& player);
 [[nodiscard]] std::shared_ptr<const AvatarAppearance> appearance(const Player& player);
 [[nodiscard]] std::pair<int, int>                     headWallSide(const Block& block);
 [[nodiscard]] bool                                    headBlock(const Block& block);

@@ -2,9 +2,12 @@
 #include "StandFixture.h"
 #include "appearance/ClassicSkin.h"
 #include "appearance/SkinKey.h"
+#include "commands/LookupBatch.h"
 #include "display/FrameSelection.h"
 #include "display/StandDisplay.h"
 #include "display/Wear.h"
+#include "lookup/BedrockLookup.h"
+#include "lookup/JavaWorker.h"
 #include "protocol/Packets.h"
 #include "storage/SkinCache.h"
 #include "storage/Store.h"
@@ -18,14 +21,18 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -472,6 +479,97 @@ static void warmSkin() {
         [&](std::size_t i) { return sample(cache.animated(store, keys[i % keys.size()])); });
 }
 
+static void capturedSkin() {
+    Store             store(":memory:");
+    const std::string pixels(128 * 128 * 4, 's');
+    const auto        expected = classicSkinKey(pixels, true);
+    store.saveClassic(*captureTexture(pixels, 128, 128, 4, true));
+    const auto verify = [&](const std::string& key) {
+        if (key != expected) {
+            throw std::runtime_error("Captured skin identity changed");
+        }
+        return key.size();
+    };
+    compare(
+        "Online Bedrock capture + SQLite save (128x128, warm)",
+        1000,
+        [&](std::size_t) {
+            const auto texture = captureTexture(pixels, 128, 128, 4, true);
+            store.saveClassic(*texture);
+            return verify(texture->key);
+        },
+        [&](std::size_t) { return verify(store.saveClassic(*inspectTexture(pixels, 128, 128, 4, true))); },
+        "head");
+}
+
+static void lookupWriteCounts() {
+    // Count executed INSERTs, including ON CONFLICT no-ops, not just changed rows.
+    static unsigned writes = 0;
+    const auto      attach = +[](sqlite3* db, char**, const sqlite3_api_routines*) {
+        return sqlite3_trace_v2(
+            db,
+            SQLITE_TRACE_STMT,
+            [](unsigned, void*, void* stmt, void*) {
+                const auto* sql = sqlite3_sql(static_cast<sqlite3_stmt*>(stmt));
+                if (sql && std::string_view(sql).starts_with("INSERT INTO skins")) {
+                    ++writes;
+                }
+                return 0;
+            },
+            nullptr);
+    };
+    const auto extension = reinterpret_cast<void (*)()>(attach);
+    if (sqlite3_auto_extension(extension) != SQLITE_OK) {
+        throw std::runtime_error("Could not attach the SQLite skin write counter");
+    }
+    Store store(":memory:");
+    sqlite3_cancel_auto_extension(extension);
+    SkinCache           skins;
+    const LookupContext context{store, skins, messages::Language::English};
+    constexpr unsigned  recipients = 128;
+    const auto          run        = [&]<typename Worker>(std::string_view                                provider,
+                                                          const std::vector<typename Worker::Completion>& ready) {
+        std::array<std::string, recipients> keys;
+        writes = 0;
+        for (unsigned i = 0; i < recipients; ++i) {
+            keys[i] = std::get<LookupHead>(context.prepare(*ready[i % ready.size()].result)).key;
+        }
+        const auto before              = writes;
+        writes                         = 0;
+        unsigned            deliveries = 0;
+        LookupBatch<Worker> batch(ready);
+        for (unsigned i = 0; i < recipients; ++i) {
+            std::optional pending{ready[i % ready.size()].key};
+            batch.deliver(pending, std::identity{}, context, [&](const auto&, const LookupOutcome& outcome) {
+                if (std::get<LookupHead>(outcome).key != keys[i]) {
+                    throw std::runtime_error("Shared lookup changed recipient identity");
+                }
+                ++deliveries;
+            });
+        }
+        if (before != recipients || writes != ready.size() || deliveries != recipients) {
+            throw std::runtime_error("Lookup write count or recipient mismatch");
+        }
+        std::cout << provider << " (" << deliveries << " recipients, distinct results: " << ready.size()
+                  << "): SQLite skin INSERTs " << before << " -> " << writes << '\n';
+    };
+    std::vector<JavaCompletion>            java;
+    std::vector<BedrockWorker::Completion> bedrock;
+    for (int i = 0; i < 8; ++i) {
+        const auto name = "fixture" + std::to_string(i);
+        const auto fill = static_cast<char>('a' + i);
+        java.push_back(
+            {JavaKey{JavaSource::Player, name},
+             std::make_shared<const JavaResult>(JavaSkin{name, *makeTexture(std::string(64 * 64 * 4, fill), false)})});
+        bedrock.push_back(
+            {name, std::make_shared<const BedrockResult>(HeadModel{"{}", std::string(kModelRgbaSize, fill)})});
+        if (i == 0 || i == 7) {
+            run.operator()<JavaWorker>("Java", java);
+            run.operator()<BedrockWorker>("Offline Bedrock", bedrock);
+        }
+    }
+}
+
 static void worldQueryCounts() {
     constexpr unsigned observers = 32, blocks = 16;
     const std::string  key = "lsk1:c:" + std::string(64, 'a');
@@ -614,6 +712,8 @@ int main() {
         leviskull::benchmarks::wear();
         leviskull::benchmarks::wearDimensionCounts();
         leviskull::benchmarks::warmSkin();
+        leviskull::benchmarks::capturedSkin();
+        leviskull::benchmarks::lookupWriteCounts();
         leviskull::benchmarks::placementQueryCounts();
         leviskull::benchmarks::worldQueryCounts();
         return 0;

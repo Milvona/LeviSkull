@@ -227,7 +227,7 @@ Point feet(const Player& player) {
     return {pos.x, pos.y, pos.z};
 }
 
-std::optional<Texture> texture(const Player& player) {
+std::optional<ClassicSkinView> texture(const Player& player) {
     const auto* skin = currentSkin(player);
     if (!skin || !skin->mSkinImpl.get()) {
         return std::nullopt;
@@ -238,7 +238,7 @@ std::optional<Texture> texture(const Player& player) {
     if (bytes.size() == 0) {
         return std::nullopt;
     }
-    return captureTexture({reinterpret_cast<const char*>(bytes.data()), bytes.size()},
+    return inspectTexture({reinterpret_cast<const char*>(bytes.data()), bytes.size()},
                           static_cast<int>(image.mWidth),
                           static_cast<int>(image.mHeight),
                           4,

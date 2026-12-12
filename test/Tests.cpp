@@ -4,6 +4,7 @@
 #include "appearance/ClassicSkin.h"
 #include "appearance/SkinKey.h"
 #include "commands/CommandAccess.h"
+#include "commands/LookupBatch.h"
 #include "commands/Messages.h"
 #include "display/HeadView.h"
 #include "display/Wear.h"
@@ -41,6 +42,7 @@ void testFrameSelection();
 void testFrameMovement();
 void testSkinCacheLookup();
 void testSkinProjection();
+void testClassicTransparency();
 
 namespace leviskull::tests {
 void testBlockRoundCache();
@@ -51,6 +53,8 @@ void testSpawnBatch();
 void testSpawnRollback();
 void testPreviewCleanup();
 void testInventoryDelivery();
+void testLookupDelivery();
+void testLookupFailure();
 } // namespace leviskull::tests
 
 namespace {
@@ -216,6 +220,13 @@ void testStore() {
     require(rejected && store.hasSkin(sample.key) && loaded && std::get<ClassicSkin>(*loaded).rgba == sample.skin.rgba
                 && std::get<ClassicSkin>(*loaded).slim && !store.hasSkin("missing"),
             "deduplicate a complete snapshot and reject mismatched content");
+    rejected = false;
+    try {
+        (void)store.saveClassic(ClassicSkinView{"short", false});
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "a borrowed view cannot bypass the classic payload size limit");
 
     constexpr std::string_view dimension = "world:Overworld";
     const Head                 head{sample.key, {180.0F, 0, 0}};
@@ -909,6 +920,22 @@ void testJavaQueue() {
         waitFor([&] { return started.load(); });
     }
     require(stopped, "shutdown stops and joins worker");
+}
+
+void testLookupDisconnect() {
+    using namespace leviskull;
+    std::optional<JavaWorker> worker;
+    require(LookupBatch(worker).empty(), "an unused provider stays idle");
+    worker.emplace([](const JavaKey&, std::stop_token) -> JavaResult { return JavaError::NoSkin; });
+    const auto first = *makeJavaKey(JavaSource::Player, "First");
+    require(worker->submit(first), "submit request before disconnect");
+    // Nobody is online when this completion arrives. Discard it without visiting recipients.
+    waitFor([&] { return !LookupBatch(worker).empty(); });
+    for (int i = 0; i < 8; ++i) {
+        require(worker->submit(*makeJavaKey(JavaSource::Player, "next" + std::to_string(i))),
+                "an abandoned completion cannot retain one of the eight slots");
+    }
+    require(!worker->submit(first), "an old key cannot join the abandoned completion");
 }
 
 constexpr leviskull::ActorUuid kAvatarSource{
@@ -1614,10 +1641,14 @@ int main(int argc, char** argv) {
         {"skin_cache", testSkinCache},
         {"skin_cache_lookup", ::testSkinCacheLookup},
         {"skin_projection", ::testSkinProjection},
+        {"classic_transparency", ::testClassicTransparency},
         {"spawn_batch", leviskull::tests::testSpawnBatch},
         {"spawn_rollback", leviskull::tests::testSpawnRollback},
         {"preview_cleanup", leviskull::tests::testPreviewCleanup},
         {"inventory_delivery", leviskull::tests::testInventoryDelivery},
+        {"lookup_delivery", leviskull::tests::testLookupDelivery},
+        {"lookup_failure", leviskull::tests::testLookupFailure},
+        {"lookup_disconnect", testLookupDisconnect},
         {"outbound_wire", testOutboundWire},
         {"view", testView},
         {"wear", testWear},

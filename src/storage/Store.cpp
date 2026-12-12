@@ -235,15 +235,28 @@ void Store::writeSkin(std::string_view key, std::string_view payload) {
 }
 
 void Store::saveClassic(const Texture& texture) {
-    const auto& skin = texture.skin;
-    if (!textureWidth(skin.rgba.size()) || texture.key != classicSkinKey(skin.rgba, skin.slim)) {
-        throw std::invalid_argument("Classic skin payload does not match its key");
+    writeClassic({texture.skin.rgba, texture.skin.slim}, texture.key);
+}
+
+std::string Store::saveClassic(ClassicSkinView skin) {
+    return writeClassic(skin, std::nullopt);
+}
+
+std::string Store::writeClassic(ClassicSkinView skin, std::optional<std::string_view> expectedKey) {
+    if (!textureWidth(skin.rgba.size())) {
+        throw std::invalid_argument("Invalid classic skin size");
     }
     std::string payload;
     payload.reserve(1 + skin.rgba.size());
     payload.push_back(skin.slim ? '\1' : '\0');
     payload.append(skin.rgba);
-    writeSkin(texture.key, payload);
+    // Hash exactly the snapshot being bound, not a second read of the native atlas.
+    auto key = classicSkinKey(std::string_view(payload).substr(1), skin.slim);
+    if (expectedKey && key != *expectedKey) {
+        throw std::invalid_argument("Classic skin payload does not match its key");
+    }
+    writeSkin(key, payload);
+    return key;
 }
 
 std::optional<std::string> Store::savePersona(const AvatarAppearance& appearance) {

@@ -33,9 +33,16 @@ std::optional<Texture> makeTexture(std::string rgba, bool slim) {
     return Texture{std::move(key), {std::move(rgba), slim}};
 }
 
-std::optional<Texture> captureTexture(std::string_view rgba, int width, int height, int depth, bool slim) {
+std::optional<ClassicSkinView> inspectTexture(std::string_view rgba, int width, int height, int depth, bool slim) {
     const auto pixels_width = textureWidth(rgba.size());
     if (!pixels_width || depth != kChannels || width != pixels_width || height != pixels_width) {
+        return std::nullopt;
+    }
+    return ClassicSkinView{rgba, slim};
+}
+
+std::optional<Texture> captureTexture(std::string_view rgba, int width, int height, int depth, bool slim) {
+    if (!inspectTexture(rgba, width, height, depth, slim)) {
         return std::nullopt;
     }
     return makeTexture(std::string(rgba), slim);
