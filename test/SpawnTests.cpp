@@ -145,4 +145,45 @@ void testSpawnRollback() {
     }
 }
 
+void testPreviewCleanup() {
+    using enum protocol::PacketId;
+    const ActorUuid               uuid{17};
+    const auto                    pair = protocol::spawnAvatar(uuid, 701, {1, 64, 0}, 45, test::personaFixture(64));
+    const auto                    undo = protocol::despawnAvatar(uuid, 701);
+    std::vector<protocol::Packet> trace;
+    try {
+        sendSpawn(uuid, 701, pair[0], pair[1], [&](const protocol::Packet& packet) {
+            trace.push_back(packet);
+            if (packet.id == AddPlayer) {
+                throw std::runtime_error("preview");
+            }
+        });
+    } catch (const std::runtime_error& error) {
+        require(std::string_view(error.what()) == "preview", "preserve AddPlayer error");
+    }
+    require(trace.size() == 4 && trace[0].id == PlayerList && trace[1].id == AddPlayer
+                && trace[2].payload == undo[0].payload && trace[3].payload == undo[1].payload,
+            "preview failure cleans up both actor and list entry");
+
+    for (int errors : {0, 1, 2, 3}) {
+        trace.clear();
+        bool failed = false;
+        try {
+            sendDespawn(uuid, 701, [&](const protocol::Packet& packet) {
+                trace.push_back(packet);
+                if (errors & (packet.id == RemoveActor ? 1 : 2)) {
+                    throw std::runtime_error(packet.id == RemoveActor ? "remove" : "unlist");
+                }
+            });
+        } catch (const std::runtime_error& error) {
+            failed = true;
+            require(std::string_view(error.what()) == (errors & 1 ? "remove" : "unlist"),
+                    "despawn preserves the first failure");
+        }
+        require(failed == (errors != 0) && trace.size() == 2 && trace[0].payload == undo[0].payload
+                    && trace[1].payload == undo[1].payload,
+                "actor removal failure must not block PlayerList removal");
+    }
+}
+
 } // namespace leviskull::tests

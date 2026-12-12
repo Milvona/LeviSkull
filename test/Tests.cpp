@@ -49,6 +49,7 @@ void testHeadChangeBatch();
 void testHeadTransaction();
 void testSpawnBatch();
 void testSpawnRollback();
+void testPreviewCleanup();
 void testInventoryDelivery();
 } // namespace leviskull::tests
 
@@ -1615,6 +1616,7 @@ int main(int argc, char** argv) {
         {"skin_projection", ::testSkinProjection},
         {"spawn_batch", leviskull::tests::testSpawnBatch},
         {"spawn_rollback", leviskull::tests::testSpawnRollback},
+        {"preview_cleanup", leviskull::tests::testPreviewCleanup},
         {"inventory_delivery", leviskull::tests::testInventoryDelivery},
         {"outbound_wire", testOutboundWire},
         {"view", testView},

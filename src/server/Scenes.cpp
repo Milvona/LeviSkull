@@ -243,9 +243,7 @@ void LeviSkull::commitPending() {
 }
 
 static void removeHeadActor(const Player& viewer, const HeadActor& actor) {
-    for (const auto& packet : protocol::despawnAvatar(actor.uuid, actor.id)) {
-        send(viewer, packet);
-    }
+    sendDespawn(actor.uuid, actor.id, [&](const protocol::Packet& packet) { send(viewer, packet); });
 }
 
 void LeviSkull::clearView(const Player& viewer, Viewer& state) {

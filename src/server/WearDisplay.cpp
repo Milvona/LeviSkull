@@ -26,9 +26,7 @@ void LeviSkull::readHelmet(const Player& player, HelmetWear& state) {
 }
 
 void LeviSkull::removeWear(const Player& player, const WearActor& actor) {
-    for (const auto& packet : protocol::despawnAvatar(actor.uuid, actor.id)) {
-        send(player, packet);
-    }
+    sendDespawn(actor.uuid, actor.id, [&](const protocol::Packet& packet) { send(player, packet); });
 }
 
 void LeviSkull::clearWear(const Player& player, Viewer& state) {

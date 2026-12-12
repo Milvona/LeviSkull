@@ -1,6 +1,7 @@
 #include "Plugin.h"
 #include "ServerMessages.h"
 #include "appearance/Appearance.h"
+#include "display/Spawn.h"
 #include "protocol/Packets.h"
 
 #include <cmath>
@@ -95,14 +96,16 @@ void LeviSkull::removeAvatar(const Player& viewer, Viewer& state) {
     if (!state.avatar) {
         return;
     }
-    const auto old = *state.avatar;
+    const auto uuid  = state.avatar->uuid;
+    const auto actor = state.avatar->actor;
     state.avatar.reset();
-    for (const auto& packet : protocol::despawnAvatar(old.uuid, old.actor)) {
-        send(viewer, packet);
-    }
+    sendDespawn(uuid, actor, [&](const protocol::Packet& packet) { send(viewer, packet); });
 }
 
 void LeviSkull::refreshAvatar(Player& player, Viewer& state) {
+    if (!state.avatar && !state.avatar_request && mAvatarRejoins.empty()) {
+        return;
+    }
     const auto now = Clock::now();
     if (state.avatar) {
         if (now >= state.avatar->expires) {
@@ -137,12 +140,10 @@ void LeviSkull::showAvatar(Player&                                 viewer,
     const auto actor   = mNextActor++;
     const auto packets = protocol::spawnAvatar(uuid, actor, anchor.position, anchor.yaw, *appearance, ids, form);
     removeAvatar(viewer, state);
+    sendSpawn(uuid, actor, packets[0], packets[1], [&](const protocol::Packet& packet) { send(viewer, packet); });
     // Persona pieces load asynchronously on the client. Avoid immediately showing its fallback skin.
     const auto delay = form == AvatarForm::Head && appearance->persona ? kPersonaHeadRevealFrames : 1;
     state.avatar.emplace(uuid, actor, Clock::now() + kAvatarLifetime, appearance, anchor, ids, form, mFrame + delay);
-    for (const auto& packet : packets) {
-        send(viewer, packet);
-    }
     const auto language = serverLanguage();
     const auto detail   = (form == AvatarForm::Head ? msg::kHeadOnly : msg::kFullBody).get(language);
     const auto skin_id  = (ids == AvatarSkinIds::Original ? msg::kOriginalId : msg::kSeparateId).get(language);

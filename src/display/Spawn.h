@@ -5,6 +5,20 @@
 
 namespace leviskull {
 
+// The list entry and the actor are independent on the client.
+template <typename Send> void sendDespawn(const ActorUuid& uuid, ActorId actor, const Send& send) {
+    const auto packets = protocol::despawnAvatar(uuid, actor);
+    try {
+        send(packets[0]);
+    } catch (...) {
+        try {
+            send(packets[1]);
+        } catch (...) {} // Preserve the first send error.
+        throw;
+    }
+    send(packets[1]);
+}
+
 // Immediate spawns are not registered in the view until both sends succeed.
 // Delayed stand/frame spawns already have a visual and use their own retirement path.
 template <typename Send>
@@ -16,13 +30,12 @@ void sendSpawn(
         adding = true;
         send(add);
     } catch (...) {
-        if (adding) {
-            try {
-                send(protocol::remove(actor));
-            } catch (...) {} // A failed RemoveActor must not block unlisting.
-        }
         try {
-            send(protocol::unlistPlayer(uuid));
+            if (adding) {
+                sendDespawn(uuid, actor, send);
+            } else {
+                send(protocol::unlistPlayer(uuid));
+            }
         } catch (...) {} // Preserve the original failure.
         throw;
     }
