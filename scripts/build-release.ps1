@@ -22,6 +22,7 @@ $files = [ordered]@{
     'mods/LeviSkull/manifest.json' = $manifest
     'README.md' = (Join-Path $root 'README.md')
     'LICENSE' = (Join-Path $root 'LICENSE')
+    'THIRD_PARTY_NOTICES.txt' = (Join-Path $root 'THIRD_PARTY_NOTICES.txt')
     'docs/CLIENT_SMOKE.md' = (Join-Path $root 'docs/CLIENT_SMOKE.md')
 }
 if (Test-Path -LiteralPath $pack -PathType Leaf) {

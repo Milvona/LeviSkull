@@ -4,7 +4,7 @@
 
 namespace leviskull::protocol {
 
-// Copyright (c) 2019-2026 GeyserMC (MIT; see LICENSE). JSON compacted; models unchanged.
+// Copyright (c) 2019-2026 GeyserMC (MIT; see THIRD_PARTY_NOTICES.txt). JSON compacted; models unchanged.
 // https://raw.githubusercontent.com/GeyserMC/Geyser/1db6e739cbd958285ab96d0f35782de767c2612e/core/src/main/resources/bedrock/geometries/geo.json
 inline constexpr std::string_view kStockClassicGeometry = R"json({
 "format_version":"1.12.0",
