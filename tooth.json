@@ -1,0 +1,40 @@
+{
+    "format_version": 3,
+    "format_uuid": "289f771f-2c9a-4d73-9f3f-8492495a924d",
+    "tooth": "github.com/Milvona/LeviSkull",
+    "version": "26.60.0",
+    "info": {
+        "name": "LeviSkull",
+        "description": "头颅展示插件：Java/Bedrock 皮肤头颅、玩家头颅物品、展示框与盔甲架展示 / Skull display plugin: Java & Bedrock skin heads, player head items, item-frame and armor-stand displays",
+        "tags": [
+            "type:mod",
+            "platform:levilamina",
+            "skull",
+            "skin"
+        ],
+        "avatar_url": ""
+    },
+    "variants": [
+        {
+            "platform": "win-x64",
+            "dependencies": {
+                "github.com/LiteLDev/LeviLamina": "26.60.5"
+            },
+            "assets": [
+                {
+                    "type": "zip",
+                    "urls": [
+                        "https://{{tooth}}/releases/download/v{{version}}/LeviSkull-windows-x64.zip"
+                    ],
+                    "placements": [
+                        {
+                            "type": "dir",
+                            "src": "LeviSkull/",
+                            "dest": "mods/LeviSkull"
+                        }
+                    ]
+                }
+            ]
+        }
+    ]
+}
