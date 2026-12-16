@@ -1,30 +1,52 @@
-# Vanilla client acceptance: full-skin heads, armor stands and item frames
+# 原版客户端验收清单
 
-Use a disposable BDS 1.26.60.6 (protocol 2225) server with the release loader recorded in `manifest.json`. Keep it under `../LeviSkull-local/qa/server`, not inside the source checkout. Use an allowlisted test account and a fresh world, not a live world or live inventory. Headless `scripts/smoke_server.py` confirms native packet decoding and database integrity; it does not establish that a real client rendered any head.
+按 [README](../README.md) 的版本要求，在 `../LeviSkull-local/qa/server` 准备独立测试服、新世界和两个白名单测试账号。先用两个原版 Bedrock 26.60 客户端无包测试，再按需复测遮罩包。不要使用线上世界或背包。
 
-1. Join with a stock Bedrock 26.60 client without the optional pack. On a test account with a classic skin, use `/sk bedrock` and `/sk java <known-public-account>` or `/sk texture <known-hash>` for a current 64×64 Java skin. Compare front/back, hat layer, size, and whether the body flashes on first visibility. Check floor, walls, chunk leave/re-entry, and disconnect/reconnect. An old-tag item, if already in the test inventory, should remain vanilla even if the old SQLite file is present beside the new DB. Do not infer a visual result solely from command success.
+`scripts/smoke_server.py` 可验证服务端启动、协议解码和数据库，不能替代以下画面检查。记录插件提交、客户端版本、资源包状态及异常复现步骤。
 
-   - With a free hotbar slot, issue `/sk bedrock`, `/sk java <known-public-account>` and, on a Persona test profile, `/sk avatar give`. At each receipt the item must already be in the client inventory without a vanilla `/give`, reconnect or slot change. Fill every inventory slot with a different item type from the head and check that issuing a head reports a full inventory and leaves the existing stacks unchanged.
-   - With two allowlisted accounts, request the same Java head before the lookup finishes. Keep one inventory full. Only the other player should receive the head and an immediate inventory update. Repeat with one requester disconnecting before delivery; no item should be granted to the disconnected account on rejoin. If offline Bedrock lookup is enabled, repeat with differently capitalized spellings of the same offline gamertag and check each item's title.
-   - Start a Persona preview, switch forms where available and clear it. Check that the prior actor and player-list entry are removed and do not reappear on the next refresh.
-   - Place, equip or frame a head made from a transparent 128×128 classic skin. The original transparency is intentional. A placed head can show the vanilla Steve block through transparent pixels; do not treat that as a rendering defect.
+## 发放与预览
 
-2. On an unused test platform, stage the six support blocks first, then the corresponding frames as in the table. `frame` and `glow_frame` should both be covered. For example, north-facing: `setblock 108 73 100 minecraft:frame ["facing_direction"=2,"item_frame_map_bit"=false,"item_frame_photo_bit"=false]`. Leaf blocks and fluids are not test supports.
+- [ ] 快捷栏留空位，分别执行 `/sk bedrock`、`/sk java <公开用户名>`、`/sk texture <有效哈希>` 和 Persona 账号的 `/sk avatar give`。收到回执时物品已可见，无需 `/give`、重连或切换槽位。
+- [ ] 用其他物品填满背包再领取。应提示背包已满，原物品数量不变。
+- [ ] 两人同时查询同一 Java 玩家，一人满包，只有另一人收到头颅。再次查询时让一人在结果返回前退出，重连后不应补发。
+- [ ] 若开启离线查询，两人以不同大小写查询同一离线 Xbox 昵称，核对各自收到的物品名称。
+- [ ] `/sk avatar` 仅本人可见；无包时 `/sk avatar head` 应提示缺包。加载遮罩包后切换 `head` 和 `full`，再用 `/sk avatar clear` 清除。旧实体和玩家列表条目均不残留。另测 60 秒自动清除。
 
-| Face | Frame position | Stone support position |
+## 放置与穿戴
+
+- [ ] 对照 Java 64×64、Bedrock 普通皮肤和 Persona 头颅。检查地面、墙面的朝向、尺寸和帽子层，首次显示时不应闪现身体。离开区块再返回、断线重连后复查。
+- [ ] 一人站立佩戴，另一人从前后观察。佩戴者看到原版头盔，旁观者看到自定义头颅。潜行、卸下或离开后无残影。
+- [ ] 用透明的 Bedrock 128×128 皮肤复测放置、穿戴、盔甲架和展示框。保留透明度是预期行为，放置后透明处可露出原版 Steve。
+- [ ] 如有旧标签物品，即使旧库仍在数据目录，也只显示原版外观。
+
+## 盔甲架
+
+- [ ] 给普通直立盔甲架装上头颅和另一件护甲。两人分别在装备前后进入视野，确认无双头、其他护甲可见。
+- [ ] 以旁边的原版架为对照，依次用红石强度 0–12 检查 13 种姿势。快速切换姿势、轻击、推动或转向，头颅应跟随动作，不在原地残留。
+- [ ] 换下头颅、破坏架子并核对掉落。用普通物品、离线模型头颅或不支持的架子缩放比例作对照，应保留原版显示。
+
+## 普通与荧光展示框
+
+在空旷区域先放石头支撑，再分别用 `frame` 和 `glow_frame` 测试下表。朝北示例：
+
+```text
+/setblock 108 73 100 minecraft:frame ["facing_direction"=2,"item_frame_map_bit"=false,"item_frame_photo_bit"=false]
+```
+
+| 朝向（`facing_direction`） | 展示框坐标 | 石头坐标 |
 | --- | --- | --- |
-| 0 Down | `100 73 100` | `100 74 100` |
-| 1 Up | `104 73 100` | `104 72 100` |
-| 2 North | `108 73 100` | `108 73 101` |
-| 3 South | `112 73 100` | `112 73 99` |
-| 4 West | `116 73 100` | `117 73 100` |
-| 5 East | `120 73 100` | `119 73 100` |
+| 0 下 | `100 73 100` | `100 74 100` |
+| 1 上 | `104 73 100` | `104 72 100` |
+| 2 北 | `108 73 100` | `108 73 101` |
+| 3 南 | `112 73 100` | `112 73 99` |
+| 4 西 | `116 73 100` | `117 73 100` |
+| 5 东 | `120 73 100` | `119 73 100` |
 
-3. Use the head on an empty frame. After the initial reveal, verify it is centered, smaller than a floor head, and not doubled by a visible vanilla skull item. Set an ordinary item in a nearby control frame; it should remain unmodified. Use the filled head frame again with empty hand for each of its eight 45-degree steps, verifying turn sense and pivot (including floor and ceiling), then punch out the display and verify immediate cleanup and intact item NBT by re-inserting the recovered item. Break a frame containing a head and separately break its support.
-4. Populate a frame, walk out of its range and back, move to a different dimension, and repeat after a graceful restart. The item should persist as vanilla frame data, not as a new `heads` placement row in SQLite. Record at least a screenshot before and after rotation and removal, plus server logs for connect and restart. If using the pack, repeat enough controls to distinguish client pack behavior from the stock animation path.
+- [ ] 放入头颅，检查居中、尺寸小于地面头颅、无原版物品重影。相邻框内的普通物品不受影响。
+- [ ] 每个安装面空手旋转八次，每次 45°，核对旋转方向和中心点，尤其是地板和天花板。
+- [ ] 取下头颅再放回，核对物品 NBT 和外观。分别破坏展示框和支撑块，确认即时清理且掉落正常。
 
-## Armor stands
+## 重载与记录
 
-1. Equip a standard upright stand with a complete Java, classic Bedrock or Persona head, plus a different item in another armor slot. Check the custom head from front and back with two stock clients (including one that approaches after equip). Wait for its initial reveal; the ordinary helmet should not remain doubled and the other slot must stay visible.
-2. In the disposable test world, use redstone strengths 0–12 to test all 13 stand poses, comparing with an adjacent vanilla control stand. Change the pose rapidly, hit the stand without breaking it, and move or turn it (including a piston or command reposition). Verify the head follows motion, pose and hurt wiggle without lingering at the old location.
-3. Replace or remove the head, break the carrier, leave render distance, change dimensions and restart. Check both views for cleanup, intact native drops and restored display after re-entry. Use an ordinary item, offline model head or unsupported stand scale as a control: the native item should remain visible.
+- [ ] 两人离开再进入显示范围、往返不同维度、正常停服重启，复查盔甲架和展示框。框内物品由原版世界保存，SQLite 的 `heads` 表不应新增对应放置记录。
+- [ ] 保留旋转前后、移除后的截图，以及连接和重启日志。启用遮罩包后复测放置和展示，与无包结果分开记录。
